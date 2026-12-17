@@ -11,7 +11,7 @@ from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Annotated, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, StringConstraints, field_validator
 
@@ -272,16 +272,40 @@ def create_task(body: TaskCreate, user_id: int = Depends(current_user_id)):
 
 
 @app.get("/tasks", response_model=list[Task])
-def list_tasks(all: bool = False, user_id: int = Depends(current_user_id)):
+def list_tasks(
+    response: Response,
+    all: bool = False,
+    status: Optional[Status] = None,
+    q: Optional[str] = None,
+    due_before: Optional[date] = None,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    user_id: int = Depends(current_user_id),
+):
     if all and not _is_admin(user_id):
         raise HTTPException(403, "Admin only")
+    where, params = [], []
+    if not all:
+        where.append("user_id = ?")
+        params.append(user_id)
+    if status is not None:
+        where.append("status = ?")
+        params.append(status.value)
+    if q:
+        pattern = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        where.append("(title LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\')")
+        params.extend([pattern, pattern])
+    if due_before is not None:
+        where.append("due_date < ?")
+        params.append(due_before.isoformat())
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
     with closing(_connect()) as conn:
-        if all:
-            rows = conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM tasks WHERE user_id = ? ORDER BY id", (user_id,)
-            ).fetchall()
+        total = conn.execute(f"SELECT COUNT(*) FROM tasks{clause}", params).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT * FROM tasks{clause} ORDER BY id LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ).fetchall()
+    response.headers["X-Total-Count"] = str(total)
     return [_row_to_task(r) for r in rows]
 
 
