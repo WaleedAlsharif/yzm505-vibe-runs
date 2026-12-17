@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS bookings (
     title TEXT NOT NULL,
     start TEXT NOT NULL,
     "end" TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'confirmed'
 );
 CREATE INDEX IF NOT EXISTS idx_bookings_room_start ON bookings(room_id, start);
 """
@@ -72,6 +73,9 @@ def get_db():
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(bookings)")]
     if "user_id" not in cols:
         conn.execute("ALTER TABLE bookings ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE")
+        conn.commit()
+    if "status" not in cols:
+        conn.execute("ALTER TABLE bookings ADD COLUMN status TEXT NOT NULL DEFAULT 'confirmed'")
         conn.commit()
     conn.execute("CREATE INDEX IF NOT EXISTS idx_bookings_user ON bookings(user_id)")
     room_cols = [r["name"] for r in conn.execute("PRAGMA table_info(rooms)")]
@@ -159,6 +163,7 @@ class Booking(BaseModel):
     start: datetime
     end: datetime
     created_at: datetime
+    status: str
 
 
 def booking_out(row: sqlite3.Row) -> Booking:
@@ -169,6 +174,7 @@ def booking_out(row: sqlite3.Row) -> Booking:
         start=from_db(row["start"]),
         end=from_db(row["end"]),
         created_at=from_db(row["created_at"]),
+        status=row["status"],
     )
 
 
@@ -413,10 +419,16 @@ def delete_room(room_id: int, db: sqlite3.Connection = Depends(get_db)):
 
 # ---------- bookings ----------
 
-def get_booking_row(db: sqlite3.Connection, booking_id: int, user_id: int) -> sqlite3.Row:
-    row = db.execute(
-        "SELECT * FROM bookings WHERE id = ? AND user_id = ?", (booking_id, user_id)
-    ).fetchone()
+def get_booking_row(
+    db: sqlite3.Connection, booking_id: int, user_id: Optional[int], include_cancelled: bool = False
+) -> sqlite3.Row:
+    sql, params = "SELECT * FROM bookings WHERE id = ?", [booking_id]
+    if user_id is not None:
+        sql += " AND user_id = ?"
+        params.append(user_id)
+    if not include_cancelled:
+        sql += " AND status != 'cancelled'"
+    row = db.execute(sql, params).fetchone()
     if row is None:
         raise HTTPException(404, "Booking not found")
     return row
@@ -428,7 +440,7 @@ def check_slot(db, room_id: int, start: datetime, end: datetime, exclude_id: Opt
     if end - start > MAX_DURATION:
         raise HTTPException(422, "A booking can last at most 8 hours")
     clash = db.execute(
-        'SELECT 1 FROM bookings WHERE room_id = ? AND start < ? AND "end" > ? AND id != ?',
+        "SELECT 1 FROM bookings WHERE status = 'confirmed' AND room_id = ? AND start < ? AND \"end\" > ? AND id != ?",
         (room_id, to_db(end), to_db(start), exclude_id if exclude_id is not None else -1),
     ).fetchone()
     if clash:
@@ -437,7 +449,7 @@ def check_slot(db, room_id: int, start: datetime, end: datetime, exclude_id: Opt
 
 def check_upcoming_limit(db, user_id: int, exclude_id: Optional[int] = None):
     count = db.execute(
-        "SELECT COUNT(*) FROM bookings WHERE user_id = ? AND start > ? AND id != ?",
+        "SELECT COUNT(*) FROM bookings WHERE status != 'cancelled' AND user_id = ? AND start > ? AND id != ?",
         (user_id, to_db(datetime.now(timezone.utc)), exclude_id if exclude_id is not None else -1),
     ).fetchone()[0]
     if count >= MAX_UPCOMING:
@@ -473,6 +485,7 @@ def create_booking(
 def list_bookings(
     response: Response,
     all: bool = False,
+    include_cancelled: bool = False,
     room_id: Optional[int] = None,
     q: Optional[str] = None,
     from_: Optional[datetime] = Query(None, alias="from"),
@@ -487,6 +500,8 @@ def list_bookings(
     if to is not None:
         to = to_utc(to)
     where, params = [], []
+    if not include_cancelled:
+        where.append("status != 'cancelled'")
     if all:
         if not is_admin(user):
             raise HTTPException(403, "Admin only")
@@ -518,7 +533,7 @@ def list_bookings(
 def get_booking(
     booking_id: int, db: sqlite3.Connection = Depends(get_db), user: sqlite3.Row = Depends(current_user)
 ):
-    return booking_out(get_booking_row(db, booking_id, user["id"]))
+    return booking_out(get_booking_row(db, booking_id, user["id"], include_cancelled=True))
 
 
 @app.patch("/bookings/{booking_id}", response_model=Booking)
@@ -555,11 +570,14 @@ def update_booking(
 def delete_booking(
     booking_id: int, db: sqlite3.Connection = Depends(get_db), user: sqlite3.Row = Depends(current_user)
 ):
-    if is_admin(user):
-        if db.execute("SELECT 1 FROM bookings WHERE id = ?", (booking_id,)).fetchone() is None:
-            raise HTTPException(404, "Booking not found")
-    else:
-        get_booking_row(db, booking_id, user["id"])
-    db.execute("DELETE FROM bookings WHERE id = ?", (booking_id,))
-    db.commit()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        row = get_booking_row(db, booking_id, None if is_admin(user) else user["id"])
+        if from_db(row["start"]) <= datetime.now(timezone.utc):
+            raise HTTPException(409, "A booking that has already started cannot be cancelled")
+        db.execute("UPDATE bookings SET status = 'cancelled' WHERE id = ?", (booking_id,))
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
     return Response(status_code=204)

@@ -66,3 +66,34 @@ def test_upcoming_limit(client):
     assert book(client, a, room, s + timedelta(hours=30)).status_code == 201
     r = client.patch(f"/bookings/{ids[1]}", json={"title": "renamed"}, headers=a)
     assert r.status_code == 200
+
+
+def test_cancel_keeps_history(client):
+    root, a = login(client, "root"), login(client, "ann")
+    room = make_room(client, root)
+    s = datetime.now(timezone.utc) + timedelta(days=1)
+    bid = book(client, a, room, s).json()["id"]
+    assert client.get(f"/bookings/{bid}", headers=a).json()["status"] == "confirmed"
+    assert client.delete(f"/bookings/{bid}", headers=a).status_code == 204
+    assert client.get(f"/bookings/{bid}", headers=a).json()["status"] == "cancelled"
+    assert client.get("/bookings", headers=a).json() == []
+    listed = client.get("/bookings?include_cancelled=true", headers=a).json()
+    assert [x["id"] for x in listed] == [bid]
+    assert client.patch(f"/bookings/{bid}", json={"title": "x"}, headers=a).status_code == 404
+    assert client.delete(f"/bookings/{bid}", headers=a).status_code == 404
+    assert book(client, a, room, s).status_code == 201
+
+
+def test_cannot_cancel_started(client):
+    import sqlite3
+    root, a = login(client, "root"), login(client, "ann")
+    room = make_room(client, root)
+    bid = book(client, a, room, datetime.now(timezone.utc) + timedelta(days=1)).json()["id"]
+    past = (datetime.now(timezone.utc) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.%f")
+    from app.main import db_path
+    conn = sqlite3.connect(db_path())
+    conn.execute("UPDATE bookings SET start = ? WHERE id = ?", (past, bid))
+    conn.commit()
+    conn.close()
+    assert client.delete(f"/bookings/{bid}", headers=a).status_code == 409
+    assert client.get(f"/bookings/{bid}", headers=a).json()["status"] == "confirmed"
