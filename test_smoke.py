@@ -125,6 +125,24 @@ def test_validation():
     assert c.patch(f"/bookings/{bid}", json={"title": ""}).status_code == 422
 
 
+def test_upcoming_limit():
+    u, other = login("greedy"), login("modest")
+    rid = c.post("/rooms", json={"name": "Lim", "capacity": 4}).json()["id"]
+
+    def mk(day, h=10, headers=u):
+        return c.post("/bookings", headers=headers, json={
+            "room_id": rid, "title": "t",
+            "start": f"2036-01-{day:02d}T{h}:00:00Z", "end": f"2036-01-{day:02d}T{h + 1}:00:00Z"})
+
+    ids = [mk(d).json()["id"] for d in range(1, 6)]
+    assert mk(6).status_code == 409
+    assert mk(1, 10, other).status_code == 409  # room clash, not limit
+    assert mk(7, 10, other).status_code == 201
+    assert c.delete(f"/bookings/{ids[0]}", headers=u).status_code == 204
+    assert mk(6).status_code == 201
+    assert c.delete(f"/rooms/{rid}").status_code == 204
+
+
 def test_buildings():
     user = login("bldg_user")
     assert c.post("/buildings", json={"name": "X"}, headers=user).status_code == 403

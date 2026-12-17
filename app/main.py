@@ -14,6 +14,7 @@ RoomName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1,
 Capacity = Annotated[int, Field(ge=1, le=500)]
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 MAX_DURATION = timedelta(hours=8)
+MAX_UPCOMING = 5
 
 TS_FMT = "%Y-%m-%dT%H:%M:%S.%f"  # fixed-width UTC, sortable as text
 
@@ -233,6 +234,15 @@ def _check_slot(db, room_id: int, start: datetime, end: datetime, exclude_id: Op
         raise HTTPException(409, "Room is already booked for an overlapping time slot")
 
 
+def _check_upcoming_limit(db, user_id: int):
+    n = db.execute(
+        "SELECT COUNT(*) FROM bookings WHERE user_id = ? AND start > ?",
+        (user_id, ser(datetime.now(timezone.utc))),
+    ).fetchone()[0]
+    if n >= MAX_UPCOMING:
+        raise HTTPException(409, f"You can have at most {MAX_UPCOMING} upcoming bookings")
+
+
 def _get_booking(db, booking_id: int, user_id: int):
     row = db.execute("SELECT * FROM bookings WHERE id = ? AND user_id = ?", (booking_id, user_id)).fetchone()
     if row is None:
@@ -247,6 +257,7 @@ def create_booking(body: BookingIn, user_id: CurrentUser):
         if body.start < datetime.now(timezone.utc):
             raise HTTPException(422, "start cannot be in the past")
         _check_slot(db, body.room_id, body.start, body.end)
+        _check_upcoming_limit(db, user_id)
         cur = db.execute(
             'INSERT INTO bookings (room_id, user_id, title, start, "end", created_at) VALUES (?, ?, ?, ?, ?, ?)',
             (body.room_id, user_id, body.title, ser(body.start), ser(body.end), ser(datetime.now(timezone.utc))),
@@ -310,6 +321,9 @@ def patch_booking(booking_id: int, body: BookingPatch, user_id: CurrentUser):
         start = data.get("start", cur.start)
         end = data.get("end", cur.end)
         _check_slot(db, cur.room_id, start, end, exclude_id=booking_id)
+        now = datetime.now(timezone.utc)
+        if start > now and cur.start <= now:
+            _check_upcoming_limit(db, user_id)
         db.execute(
             'UPDATE bookings SET title = ?, start = ?, "end" = ? WHERE id = ?',
             (title, ser(start), ser(end), booking_id),
