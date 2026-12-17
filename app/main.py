@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     title TEXT NOT NULL,
     description TEXT,
     status TEXT NOT NULL DEFAULT 'todo',
+    priority TEXT NOT NULL DEFAULT 'medium',
     due_date TEXT,
     created_at TEXT NOT NULL,
     user_id INTEGER REFERENCES users(id),
@@ -49,12 +50,23 @@ CREATE TABLE IF NOT EXISTS users (
 META_SCHEMA = "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
 
 TOKEN_TTL_SECONDS = 24 * 3600
+MAX_IN_PROGRESS = 3
 
 
 class Status(str, Enum):
     todo = "todo"
     in_progress = "in_progress"
     done = "done"
+
+
+class Priority(str, Enum):
+    low = "low"
+    medium = "medium"
+    high = "high"
+
+
+class SortBy(str, Enum):
+    priority = "priority"
 
 
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
@@ -64,6 +76,7 @@ class TaskCreate(BaseModel):
     title: Title
     description: Optional[str] = None
     status: Status = Status.todo
+    priority: Priority = Priority.medium
     due_date: Optional[date] = None
     project_id: Optional[int] = None
 
@@ -79,10 +92,11 @@ class TaskUpdate(BaseModel):
     title: Optional[Title] = None
     description: Optional[str] = None
     status: Optional[Status] = None
+    priority: Optional[Priority] = None
     due_date: Optional[date] = None
     project_id: Optional[int] = None
 
-    @field_validator("title", "status")
+    @field_validator("title", "status", "priority")
     @classmethod
     def not_null(cls, v):
         if v is None:
@@ -95,6 +109,7 @@ class Task(BaseModel):
     title: str
     description: Optional[str] = None
     status: Status
+    priority: Priority
     due_date: Optional[date] = None
     created_at: datetime
     project_id: Optional[int] = None
@@ -147,6 +162,8 @@ def _connect() -> sqlite3.Connection:
         conn.execute("ALTER TABLE tasks ADD COLUMN user_id INTEGER REFERENCES users(id)")
     if "project_id" not in columns:
         conn.execute("ALTER TABLE tasks ADD COLUMN project_id INTEGER REFERENCES projects(id)")
+    if "priority" not in columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium'")
     return conn
 
 
@@ -158,6 +175,14 @@ def _check_project(conn: sqlite3.Connection, project_id: Optional[int], user_id:
     ).fetchone()
     if row is None:
         raise HTTPException(422, "project_id must be one of your own projects")
+
+
+def _check_in_progress_limit(conn: sqlite3.Connection, user_id: int) -> None:
+    count = conn.execute(
+        "SELECT COUNT(*) FROM tasks WHERE user_id = ? AND status = 'in_progress'", (user_id,)
+    ).fetchone()[0]
+    if count >= MAX_IN_PROGRESS:
+        raise HTTPException(409, f"At most {MAX_IN_PROGRESS} tasks can be in_progress at once")
 
 
 def _row_to_task(row: sqlite3.Row) -> Task:
@@ -339,14 +364,18 @@ def delete_project(project_id: int, force: bool = False, user_id: int = Depends(
 def create_task(body: TaskCreate, user_id: int = Depends(current_user_id)):
     created_at = datetime.now(timezone.utc).isoformat()
     with closing(_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         _check_project(conn, body.project_id, user_id)
+        if body.status == Status.in_progress:
+            _check_in_progress_limit(conn, user_id)
         cur = conn.execute(
-            "INSERT INTO tasks (title, description, status, due_date, created_at, user_id, project_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (title, description, status, priority, due_date, created_at, user_id, project_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 body.title,
                 body.description,
                 body.status.value,
+                body.priority.value,
                 body.due_date.isoformat() if body.due_date else None,
                 created_at,
                 user_id,
@@ -365,6 +394,7 @@ def list_tasks(
     q: Optional[str] = None,
     due_before: Optional[date] = None,
     project_id: Optional[int] = None,
+    sort: Optional[SortBy] = None,
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     user_id: int = Depends(current_user_id),
@@ -389,10 +419,16 @@ def list_tasks(
         where.append("project_id = ?")
         params.append(project_id)
     clause = (" WHERE " + " AND ".join(where)) if where else ""
+    order = "id"
+    if sort == SortBy.priority:
+        order = (
+            "CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, "
+            "due_date IS NULL, due_date, id"
+        )
     with closing(_connect()) as conn:
         total = conn.execute(f"SELECT COUNT(*) FROM tasks{clause}", params).fetchone()[0]
         rows = conn.execute(
-            f"SELECT * FROM tasks{clause} ORDER BY id LIMIT ? OFFSET ?",
+            f"SELECT * FROM tasks{clause} ORDER BY {order} LIMIT ? OFFSET ?",
             (*params, limit, offset),
         ).fetchall()
     response.headers["X-Total-Count"] = str(total)
@@ -421,7 +457,16 @@ def update_task(task_id: int, body: TaskUpdate, user_id: int = Depends(current_u
             value = value.isoformat()
         changes[name] = value
     with closing(_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         _check_project(conn, changes.get("project_id"), user_id)
+        if changes.get("status") == Status.in_progress.value:
+            current = conn.execute(
+                "SELECT status FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id)
+            ).fetchone()
+            if current is None:
+                raise HTTPException(404, "Task not found")
+            if current["status"] != Status.in_progress.value:
+                _check_in_progress_limit(conn, user_id)
         if changes:
             assignments = ", ".join(f"{k} = ?" for k in changes)
             cur = conn.execute(
