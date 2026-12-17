@@ -98,3 +98,26 @@ def test_ownership():
     assert client.delete(f"/products/{pid}", headers=b).status_code == 403
     assert client.patch(f"/products/{pid}", json={"stock": 2}, headers=a).status_code == 200
     assert client.delete(f"/products/{pid}", headers=a).status_code == 204
+
+
+def test_admin(monkeypatch):
+    monkeypatch.setenv("ADMIN_USERNAME", "boss")
+    boss, seller, other = _auth("boss"), _auth("adm_seller"), _auth("adm_other")
+    body = {"name": "Cup", "price": 2, "stock": 1}
+    pid = client.post("/products", json=body, headers=seller).json()["id"]
+
+    assert client.get("/admin/users").status_code == 401
+    assert client.get("/admin/users", headers=seller).status_code == 403
+    r = client.get("/admin/users", headers=boss)
+    assert r.status_code == 200
+    assert all(set(u) == {"id", "username"} for u in r.json())
+    assert {"boss", "adm_seller"} <= {u["username"] for u in r.json()}
+
+    assert client.patch(f"/products/{pid}", json={"stock": 9}, headers=other).status_code == 403
+    assert client.patch(f"/products/{pid}", json={"stock": 9}, headers=boss).json()["stock"] == 9
+    assert client.delete(f"/products/{pid}", headers=boss).status_code == 204
+
+    monkeypatch.delenv("ADMIN_USERNAME")
+    assert client.get("/admin/users", headers=boss).status_code == 403
+    monkeypatch.setenv("ADMIN_USERNAME", "")
+    assert client.get("/admin/users", headers=boss).status_code == 403

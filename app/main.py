@@ -6,7 +6,15 @@ from typing import Annotated, Optional
 from fastapi import Depends, FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field, field_validator
 
-from .auth import _DUMMY_HASH, create_token, current_user_id, hash_password, verify_password
+from .auth import (
+    _DUMMY_HASH,
+    create_token,
+    current_user_id,
+    hash_password,
+    is_admin,
+    require_admin,
+    verify_password,
+)
 from .db import get_db
 
 app = FastAPI(title="Mini Shop API")
@@ -118,6 +126,13 @@ def login(body: Credentials):
     return {"access_token": create_token(row["id"]), "token_type": "bearer"}
 
 
+@app.get("/admin/users", response_model=list[UserOut])
+def admin_list_users(_: int = Depends(require_admin)):
+    with get_db() as conn:
+        rows = conn.execute("SELECT id, username FROM users ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
+
+
 def _get_or_404(conn, product_id: int):
     row = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
     if row is None:
@@ -127,7 +142,7 @@ def _get_or_404(conn, product_id: int):
 
 def _get_owned(conn, product_id: int, user_id: int):
     row = _get_or_404(conn, product_id)
-    if row["seller_id"] != user_id:
+    if row["seller_id"] != user_id and not is_admin(user_id):
         raise HTTPException(status_code=403, detail="Not the seller of this product")
     return row
 

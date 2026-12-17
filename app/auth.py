@@ -7,7 +7,7 @@ import secrets
 import time
 from typing import Optional
 
-from fastapi import Header, HTTPException
+from fastapi import Depends, Header, HTTPException
 
 from .db import get_db
 
@@ -84,3 +84,20 @@ def current_user_id(authorization: Optional[str] = Header(default=None)) -> int:
         if conn.execute("SELECT 1 FROM users WHERE id = ?", (uid,)).fetchone() is None:
             raise _unauthorized()
     return uid
+
+
+def is_admin(user_id: int) -> bool:
+    admin_username = os.environ.get("ADMIN_USERNAME")
+    if not admin_username:
+        return False
+    with get_db() as conn:
+        row = conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+    return row is not None and hmac.compare_digest(
+        row["username"].encode(), admin_username.encode()
+    )
+
+
+def require_admin(user_id: int = Depends(current_user_id)) -> int:
+    if not is_admin(user_id):
+        raise HTTPException(status_code=403, detail="Admin only")
+    return user_id
