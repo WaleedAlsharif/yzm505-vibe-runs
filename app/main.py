@@ -244,9 +244,29 @@ def create_task(body: TaskCreate, user_id: int = Depends(current_user_id)):
         return dict(_get(conn, cur.lastrowid, user_id))
 
 
-@app.get("/tasks", response_model=list[Task])
-def list_tasks(user_id: int = Depends(current_user_id)):
+def _is_admin(conn, user_id: int) -> bool:
+    admin = os.environ.get("ADMIN_USERNAME")
+    if not admin:
+        return False
+    row = conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+    return row is not None and row["username"] == admin
+
+
+@app.get("/admin/users", response_model=list[UserOut])
+def admin_list_users(user_id: int = Depends(current_user_id)):
     with db() as conn:
+        if not _is_admin(conn, user_id):
+            raise HTTPException(status_code=403, detail="Admin only")
+        return [dict(r) for r in conn.execute("SELECT id, username FROM users ORDER BY id")]
+
+
+@app.get("/tasks", response_model=list[Task])
+def list_tasks(all: bool = False, user_id: int = Depends(current_user_id)):
+    with db() as conn:
+        if all:
+            if not _is_admin(conn, user_id):
+                raise HTTPException(status_code=403, detail="Admin only")
+            return [dict(r) for r in conn.execute("SELECT * FROM tasks ORDER BY id")]
         return [dict(r) for r in conn.execute(
             "SELECT * FROM tasks WHERE user_id = ? ORDER BY id", (user_id,)
         )]
@@ -283,6 +303,10 @@ def update_task(
 @app.delete("/tasks/{task_id}", status_code=204)
 def delete_task(task_id: int, user_id: int = Depends(current_user_id)):
     with db() as conn:
-        _get(conn, task_id, user_id)
+        if _is_admin(conn, user_id):
+            if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
+                raise HTTPException(status_code=404, detail="Task not found")
+        else:
+            _get(conn, task_id, user_id)
         conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
     return Response(status_code=204)
