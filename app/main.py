@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     due_date TEXT,
     created_at TEXT NOT NULL,
     user_id INTEGER REFERENCES users(id),
-    project_id INTEGER REFERENCES projects(id)
+    project_id INTEGER REFERENCES projects(id),
+    deleted_at TEXT
 )
 """
 
@@ -164,6 +165,8 @@ def _connect() -> sqlite3.Connection:
         conn.execute("ALTER TABLE tasks ADD COLUMN project_id INTEGER REFERENCES projects(id)")
     if "priority" not in columns:
         conn.execute("ALTER TABLE tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium'")
+    if "deleted_at" not in columns:
+        conn.execute("ALTER TABLE tasks ADD COLUMN deleted_at TEXT")
     return conn
 
 
@@ -179,7 +182,7 @@ def _check_project(conn: sqlite3.Connection, project_id: Optional[int], user_id:
 
 def _check_in_progress_limit(conn: sqlite3.Connection, user_id: int) -> None:
     count = conn.execute(
-        "SELECT COUNT(*) FROM tasks WHERE user_id = ? AND status = 'in_progress'", (user_id,)
+        "SELECT COUNT(*) FROM tasks WHERE user_id = ? AND status = 'in_progress' AND deleted_at IS NULL", (user_id,)
     ).fetchone()[0]
     if count >= MAX_IN_PROGRESS:
         raise HTTPException(409, f"At most {MAX_IN_PROGRESS} tasks can be in_progress at once")
@@ -188,6 +191,7 @@ def _check_in_progress_limit(conn: sqlite3.Connection, user_id: int) -> None:
 def _row_to_task(row: sqlite3.Row) -> Task:
     data = dict(row)
     data.pop("user_id", None)
+    data.pop("deleted_at", None)
     return Task(**data)
 
 
@@ -351,7 +355,7 @@ def delete_project(project_id: int, force: bool = False, user_id: int = Depends(
         if row is None:
             raise HTTPException(404, "Project not found")
         count = conn.execute(
-            "SELECT COUNT(*) FROM tasks WHERE project_id = ?", (project_id,)
+            "SELECT COUNT(*) FROM tasks WHERE project_id = ? AND deleted_at IS NULL", (project_id,)
         ).fetchone()[0]
         if count and not force:
             raise HTTPException(409, "Project still has tasks; use force=true to delete them too")
@@ -401,7 +405,7 @@ def list_tasks(
 ):
     if all and not _is_admin(user_id):
         raise HTTPException(403, "Admin only")
-    where, params = [], []
+    where, params = ["deleted_at IS NULL"], []
     if not all:
         where.append("user_id = ?")
         params.append(user_id)
@@ -418,7 +422,7 @@ def list_tasks(
     if project_id is not None:
         where.append("project_id = ?")
         params.append(project_id)
-    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    clause = " WHERE " + " AND ".join(where)
     order = "id"
     if sort == SortBy.priority:
         order = (
@@ -435,11 +439,22 @@ def list_tasks(
     return [_row_to_task(r) for r in rows]
 
 
+@app.get("/tasks/trash", response_model=list[Task])
+def list_trash(user_id: int = Depends(current_user_id)):
+    with closing(_connect()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM tasks WHERE user_id = ? AND deleted_at IS NOT NULL "
+            "ORDER BY deleted_at DESC, id",
+            (user_id,),
+        ).fetchall()
+    return [_row_to_task(r) for r in rows]
+
+
 @app.get("/tasks/{task_id}", response_model=Task)
 def get_task(task_id: int, user_id: int = Depends(current_user_id)):
     with closing(_connect()) as conn:
         row = conn.execute(
-            "SELECT * FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id)
+            "SELECT * FROM tasks WHERE id = ? AND user_id = ? AND deleted_at IS NULL", (task_id, user_id)
         ).fetchone()
     if row is None:
         raise HTTPException(404, "Task not found")
@@ -461,7 +476,7 @@ def update_task(task_id: int, body: TaskUpdate, user_id: int = Depends(current_u
         _check_project(conn, changes.get("project_id"), user_id)
         if changes.get("status") == Status.in_progress.value:
             current = conn.execute(
-                "SELECT status FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id)
+                "SELECT status FROM tasks WHERE id = ? AND user_id = ? AND deleted_at IS NULL", (task_id, user_id)
             ).fetchone()
             if current is None:
                 raise HTTPException(404, "Task not found")
@@ -470,13 +485,14 @@ def update_task(task_id: int, body: TaskUpdate, user_id: int = Depends(current_u
         if changes:
             assignments = ", ".join(f"{k} = ?" for k in changes)
             cur = conn.execute(
-                f"UPDATE tasks SET {assignments} WHERE id = ? AND user_id = ?",
+                f"UPDATE tasks SET {assignments} WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
                 (*changes.values(), task_id, user_id),
             )
             if cur.rowcount == 0:
                 raise HTTPException(404, "Task not found")
         row = conn.execute(
-            "SELECT * FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id)
+            "SELECT * FROM tasks WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
+            (task_id, user_id),
         ).fetchone()
     if row is None:
         raise HTTPException(404, "Task not found")
@@ -484,15 +500,38 @@ def update_task(task_id: int, body: TaskUpdate, user_id: int = Depends(current_u
 
 
 @app.delete("/tasks/{task_id}", status_code=204)
-def delete_task(task_id: int, user_id: int = Depends(current_user_id)):
+def delete_task(task_id: int, permanent: bool = False, user_id: int = Depends(current_user_id)):
     admin = _is_admin(user_id)
+    owner = "" if admin else " AND user_id = ?"
+    owner_params = () if admin else (user_id,)
     with closing(_connect()) as conn, conn:
-        if admin:
-            cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        if permanent:
+            cur = conn.execute(f"DELETE FROM tasks WHERE id = ?{owner}", (task_id, *owner_params))
         else:
             cur = conn.execute(
-                "DELETE FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id)
+                f"UPDATE tasks SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL{owner}",
+                (datetime.now(timezone.utc).isoformat(), task_id, *owner_params),
             )
     if cur.rowcount == 0:
         raise HTTPException(404, "Task not found")
     return Response(status_code=204)
+
+
+@app.post("/tasks/{task_id}/restore", response_model=Task)
+def restore_task(task_id: int, user_id: int = Depends(current_user_id)):
+    admin = _is_admin(user_id)
+    owner = "" if admin else " AND user_id = ?"
+    owner_params = () if admin else (user_id,)
+    with closing(_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            f"SELECT * FROM tasks WHERE id = ? AND deleted_at IS NOT NULL{owner}",
+            (task_id, *owner_params),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(404, "Task not found")
+        if row["status"] == Status.in_progress.value:
+            _check_in_progress_limit(conn, row["user_id"])
+        conn.execute("UPDATE tasks SET deleted_at = NULL WHERE id = ?", (task_id,))
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return _row_to_task(row)
