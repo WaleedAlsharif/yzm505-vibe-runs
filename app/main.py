@@ -205,6 +205,28 @@ def login(body: Credentials, db: sqlite3.Connection = Depends(get_db)):
     return {"access_token": _make_token(db, row["id"]), "token_type": "bearer"}
 
 
+def _is_admin(db: sqlite3.Connection, user_id: int) -> bool:
+    admin_name = os.environ.get("ADMIN_USERNAME")
+    if not admin_name:
+        return False
+    row = db.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+    return row is not None and row["username"] == admin_name
+
+
+def require_admin(
+    user_id: int = Depends(current_user_id),
+    db: sqlite3.Connection = Depends(get_db),
+) -> int:
+    if not _is_admin(db, user_id):
+        raise HTTPException(status_code=403, detail="Admin only")
+    return user_id
+
+
+@app.get("/admin/users", response_model=list[UserOut])
+def list_users(_: int = Depends(require_admin), db: sqlite3.Connection = Depends(get_db)):
+    return [dict(r) for r in db.execute("SELECT id, username FROM users ORDER BY id")]
+
+
 def _get_row(db: sqlite3.Connection, task_id: int, user_id: int) -> sqlite3.Row:
     row = db.execute(
         "SELECT * FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id)
@@ -237,7 +259,15 @@ def create_task(
 
 
 @app.get("/tasks", response_model=list[Task])
-def list_tasks(user_id: int = Depends(current_user_id), db: sqlite3.Connection = Depends(get_db)):
+def list_tasks(
+    all: bool = False,
+    user_id: int = Depends(current_user_id),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    if all:
+        if not _is_admin(db, user_id):
+            raise HTTPException(status_code=403, detail="Admin only")
+        return [dict(r) for r in db.execute("SELECT * FROM tasks ORDER BY id")]
     return [
         dict(r)
         for r in db.execute("SELECT * FROM tasks WHERE user_id = ? ORDER BY id", (user_id,))
@@ -285,7 +315,12 @@ def delete_task(
     user_id: int = Depends(current_user_id),
     db: sqlite3.Connection = Depends(get_db),
 ):
-    _get_row(db, task_id, user_id)
-    db.execute("DELETE FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id))
+    if _is_admin(db, user_id):
+        cur = db.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Task not found")
+    else:
+        _get_row(db, task_id, user_id)
+        db.execute("DELETE FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id))
     db.commit()
     return Response(status_code=204)
