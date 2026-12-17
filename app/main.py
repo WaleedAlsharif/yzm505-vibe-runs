@@ -1,3 +1,5 @@
+import csv
+import io
 import sqlite3
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
@@ -410,6 +412,55 @@ def list_orders(user_id: int = Depends(current_user_id)):
             "SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC", (user_id,)
         ).fetchall()
         return [_load_order(conn, r) for r in rows]
+
+
+@app.get("/orders/export.csv")
+def export_orders_csv(user_id: int = Depends(current_user_id)):
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM orders WHERE user_id = ? ORDER BY id", (user_id,)
+        ).fetchall()
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(["id", "created_at", "subtotal", "discount", "tax", "total"])
+    for r in rows:
+        subtotal = r["total"] if r["subtotal"] is None else r["subtotal"]
+        writer.writerow(
+            [
+                r["id"],
+                r["created_at"],
+                f"{subtotal:.2f}",
+                f"{r['discount']:.2f}",
+                f"{r['tax']:.2f}",
+                f"{r['total']:.2f}",
+            ]
+        )
+    return Response(content=buf.getvalue(), media_type="text/csv")
+
+
+class Stats(BaseModel):
+    products: int
+    units_sold: int
+    revenue: float
+
+
+@app.get("/stats", response_model=Stats)
+def stats(user_id: int = Depends(current_user_id)):
+    with get_db() as conn:
+        products = conn.execute(
+            "SELECT COUNT(*) FROM products WHERE seller_id = ? AND archived = 0",
+            (user_id,),
+        ).fetchone()[0]
+        lines = conn.execute(
+            "SELECT oi.quantity, oi.unit_price FROM order_items oi "
+            "JOIN products p ON p.id = oi.product_id WHERE p.seller_id = ?",
+            (user_id,),
+        ).fetchall()
+    units = sum(l["quantity"] for l in lines)
+    revenue = _money(
+        sum((Decimal(repr(l["unit_price"])) * l["quantity"] for l in lines), Decimal(0))
+    )
+    return {"products": products, "units_sold": units, "revenue": float(revenue)}
 
 
 @app.get("/orders/{order_id}", response_model=Order)
