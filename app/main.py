@@ -1,11 +1,18 @@
+import base64
+import hashlib
+import hmac
+import json
 import os
+import secrets
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Annotated, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -23,9 +30,72 @@ CREATE TABLE IF NOT EXISTS products (
     description TEXT,
     price REAL NOT NULL,
     stock INTEGER NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    seller_id INTEGER REFERENCES users(id)
 )
 """
+
+USERS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL
+)
+"""
+
+TOKEN_TTL_SECONDS = 3600
+_FALLBACK_SECRET = secrets.token_bytes(32)
+
+
+def secret_key() -> bytes:
+    key = os.environ.get("SECRET_KEY")
+    return key.encode() if key else _FALLBACK_SECRET
+
+
+def _b64e(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _b64d(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000)
+    return f"{salt.hex()}${digest.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    salt_hex, digest_hex = stored.split("$")
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt_hex), 200_000)
+    return hmac.compare_digest(digest.hex(), digest_hex)
+
+
+DUMMY_HASH = hash_password("dummy")
+
+
+def create_token(user_id: int) -> str:
+    header = _b64e(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+    payload = _b64e(json.dumps({"sub": str(user_id), "exp": int(time.time()) + TOKEN_TTL_SECONDS}).encode())
+    sig = hmac.new(secret_key(), f"{header}.{payload}".encode(), hashlib.sha256).digest()
+    return f"{header}.{payload}.{_b64e(sig)}"
+
+
+def decode_token(token: str) -> Optional[int]:
+    try:
+        header, payload, sig = token.split(".")
+        expected = hmac.new(secret_key(), f"{header}.{payload}".encode(), hashlib.sha256).digest()
+        if not hmac.compare_digest(expected, _b64d(sig)):
+            return None
+        if json.loads(_b64d(header)).get("alg") != "HS256":
+            return None
+        claims = json.loads(_b64d(payload))
+        if claims["exp"] < time.time():
+            return None
+        return int(claims["sub"])
+    except Exception:
+        return None
 
 
 def db_path() -> str:
@@ -39,7 +109,11 @@ def db_path() -> str:
 def get_db():
     conn = sqlite3.connect(db_path())
     conn.row_factory = sqlite3.Row
+    conn.execute(USERS_SCHEMA)
     conn.execute(SCHEMA)
+    columns = [r["name"] for r in conn.execute("PRAGMA table_info(products)")]
+    if "seller_id" not in columns:
+        conn.execute("ALTER TABLE products ADD COLUMN seller_id INTEGER REFERENCES users(id)")
     try:
         yield conn
         conn.commit()
@@ -79,6 +153,25 @@ class ProductUpdate(BaseModel):
         return self
 
 
+Username = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+Password = Annotated[str, StringConstraints(min_length=1, max_length=128)]
+
+
+class Credentials(BaseModel):
+    username: Username
+    password: Password
+
+
+class User(BaseModel):
+    id: int
+    username: str
+
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str
+
+
 class Product(BaseModel):
     id: int
     name: str
@@ -86,6 +179,7 @@ class Product(BaseModel):
     price: float
     stock: int
     created_at: str
+    seller_id: Optional[int]
 
 
 app = FastAPI(title="Mini Shop")
@@ -98,12 +192,67 @@ def fetch(db: sqlite3.Connection, product_id: int) -> sqlite3.Row:
     return row
 
 
+bearer = HTTPBearer(auto_error=False)
+
+
+def current_user(
+    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer),
+    db: sqlite3.Connection = Depends(get_db),
+) -> sqlite3.Row:
+    unauthorized = HTTPException(
+        status_code=401, detail="Not authenticated", headers={"WWW-Authenticate": "Bearer"}
+    )
+    if creds is None:
+        raise unauthorized
+    user_id = decode_token(creds.credentials)
+    if user_id is None:
+        raise unauthorized
+    user = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if user is None:
+        raise unauthorized
+    return user
+
+
+def fetch_owned(db: sqlite3.Connection, product_id: int, user: sqlite3.Row) -> sqlite3.Row:
+    row = fetch(db, product_id)
+    if row["seller_id"] != user["id"]:
+        raise HTTPException(status_code=403, detail="Not your product")
+    return row
+
+
+@app.post("/auth/register", response_model=User, status_code=201)
+def register(body: Credentials, db: sqlite3.Connection = Depends(get_db)):
+    try:
+        cur = db.execute(
+            "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+            (body.username, hash_password(body.password)),
+        )
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="Username already taken")
+    return {"id": cur.lastrowid, "username": body.username}
+
+
+@app.post("/auth/login", response_model=Token)
+def login(body: Credentials, db: sqlite3.Connection = Depends(get_db)):
+    user = db.execute("SELECT * FROM users WHERE username = ?", (body.username,)).fetchone()
+    ok = verify_password(body.password, user["password_hash"] if user else DUMMY_HASH)
+    if user is None or not ok:
+        raise HTTPException(
+            status_code=401, detail="Invalid credentials", headers={"WWW-Authenticate": "Bearer"}
+        )
+    return {"access_token": create_token(user["id"]), "token_type": "bearer"}
+
+
 @app.post("/products", response_model=Product, status_code=201)
-def create_product(body: ProductCreate, db: sqlite3.Connection = Depends(get_db)):
+def create_product(
+    body: ProductCreate,
+    user: sqlite3.Row = Depends(current_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
     now = datetime.now(timezone.utc).isoformat()
     cur = db.execute(
-        "INSERT INTO products (name, description, price, stock, created_at) VALUES (?, ?, ?, ?, ?)",
-        (body.name, body.description, body.price, body.stock, now),
+        "INSERT INTO products (name, description, price, stock, created_at, seller_id) VALUES (?, ?, ?, ?, ?, ?)",
+        (body.name, body.description, body.price, body.stock, now, user["id"]),
     )
     return dict(fetch(db, cur.lastrowid))
 
@@ -119,8 +268,13 @@ def get_product(product_id: int, db: sqlite3.Connection = Depends(get_db)):
 
 
 @app.patch("/products/{product_id}", response_model=Product)
-def update_product(product_id: int, body: ProductUpdate, db: sqlite3.Connection = Depends(get_db)):
-    fetch(db, product_id)
+def update_product(
+    product_id: int,
+    body: ProductUpdate,
+    user: sqlite3.Row = Depends(current_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    fetch_owned(db, product_id, user)
     changes = {k: getattr(body, k) for k in body.model_fields_set}
     if changes:
         cols = ", ".join(f"{k} = ?" for k in changes)
@@ -129,7 +283,11 @@ def update_product(product_id: int, body: ProductUpdate, db: sqlite3.Connection 
 
 
 @app.delete("/products/{product_id}", status_code=204)
-def delete_product(product_id: int, db: sqlite3.Connection = Depends(get_db)):
-    fetch(db, product_id)
+def delete_product(
+    product_id: int,
+    user: sqlite3.Row = Depends(current_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    fetch_owned(db, product_id, user)
     db.execute("DELETE FROM products WHERE id = ?", (product_id,))
     return Response(status_code=204)

@@ -6,7 +6,15 @@ from fastapi.testclient import TestClient
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path/'t.db'}")
     from app.main import app
-    return TestClient(app)
+    c = TestClient(app)
+    c.headers.update(auth(c, "alice"))
+    return c
+
+
+def auth(client, username):
+    client.post("/auth/register", json={"username": username, "password": "pw"})
+    r = client.post("/auth/login", json={"username": username, "password": "pw"})
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
 
 def test_crud(client):
@@ -63,3 +71,40 @@ def test_valid_edges(client):
     r = client.post("/products", json={"name": "  " + "x" * 120 + "  ", "price": 100000, "stock": 0})
     assert r.status_code == 201 and r.json()["name"] == "x" * 120
     assert client.post("/products", json={"name": "a", "price": 0.01}).status_code == 201
+
+
+def test_register_and_login(client):
+    r = client.post("/auth/register", json={"username": "bob", "password": "pw"})
+    assert r.status_code == 201 and set(r.json()) == {"id", "username"} and r.json()["username"] == "bob"
+    assert client.post("/auth/register", json={"username": "bob", "password": "x"}).status_code == 409
+    r = client.post("/auth/login", json={"username": "bob", "password": "pw"})
+    assert r.status_code == 200 and r.json()["token_type"] == "bearer" and r.json()["access_token"]
+    assert client.post("/auth/login", json={"username": "bob", "password": "no"}).status_code == 401
+    assert client.post("/auth/login", json={"username": "nobody", "password": "pw"}).status_code == 401
+    assert client.post("/auth/register", json={"username": "x"}).status_code == 422
+
+
+def test_anonymous_reads_but_cannot_write(client):
+    p = client.post("/products", json={"name": "Mug", "price": 1}).json()
+    anon = TestClient(client.app)
+    assert anon.get("/products").status_code == 200
+    assert anon.get(f"/products/{p['id']}").status_code == 200
+    assert anon.post("/products", json={"name": "a", "price": 1}).status_code == 401
+    assert anon.patch(f"/products/{p['id']}", json={"name": "b"}).status_code == 401
+    assert anon.delete(f"/products/{p['id']}").status_code == 401
+    bad = {"Authorization": "Bearer garbage"}
+    assert anon.post("/products", json={"name": "a", "price": 1}, headers=bad).status_code == 401
+    assert anon.delete(f"/products/{p['id']}", headers=bad).status_code == 401
+
+
+def test_only_seller_can_modify(client):
+    p = client.post("/products", json={"name": "Mug", "price": 1}).json()
+    assert p["seller_id"] is not None
+    bob = auth(client, "bob")
+    assert client.patch(f"/products/{p['id']}", json={"name": "x"}, headers=bob).status_code == 403
+    assert client.delete(f"/products/{p['id']}", headers=bob).status_code == 403
+    assert client.get(f"/products/{p['id']}").json()["name"] == "Mug"
+    q = client.post("/products", json={"name": "Cup", "price": 1}, headers=bob).json()
+    assert q["seller_id"] != p["seller_id"]
+    assert client.patch(f"/products/{q['id']}", json={"name": "y"}, headers=bob).status_code == 200
+    assert client.delete(f"/products/{q['id']}", headers=bob).status_code == 204
