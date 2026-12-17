@@ -11,12 +11,12 @@ def client(tmp_path, monkeypatch):
 
 
 def test_crud_flow(client):
-    r = client.post("/tasks", json={"title": "a", "due_date": "2026-01-02"})
+    r = client.post("/tasks", json={"title": "a", "due_date": "2999-01-02"})
     assert r.status_code == 201
     task = r.json()
     assert task["status"] == "todo"
     assert task["description"] is None
-    assert task["due_date"] == "2026-01-02"
+    assert task["due_date"] == "2999-01-02"
     assert task["created_at"]
 
     r = client.patch(f"/tasks/{task['id']}", json={"status": "done", "description": "x"})
@@ -38,3 +38,23 @@ def test_validation(client):
     assert client.post("/tasks", json={"title": "a", "status": "bad"}).status_code == 422
     tid = client.post("/tasks", json={"title": "a"}).json()["id"]
     assert client.patch(f"/tasks/{tid}", json={"title": None}).status_code == 422
+
+
+def test_title_rules(client):
+    assert client.post("/tasks", json={"title": "   "}).status_code == 422
+    r = client.post("/tasks", json={"title": "  hi  "})
+    assert r.status_code == 201 and r.json()["title"] == "hi"
+    assert client.post("/tasks", json={"title": "x" * 200}).status_code == 201
+    r = client.post("/tasks", json={"title": "x" * 201})
+    assert r.status_code == 422 and "detail" in r.json()
+    tid = r.json() and client.post("/tasks", json={"title": "a"}).json()["id"]
+    assert client.patch(f"/tasks/{tid}", json={"title": " "}).status_code == 422
+    assert client.patch(f"/tasks/{tid}", json={"title": "x" * 201}).status_code == 422
+    assert client.patch(f"/tasks/{tid}", json={"status": "bad"}).status_code == 422
+
+
+def test_due_date_past(client):
+    r = client.post("/tasks", json={"title": "a", "due_date": "2000-01-01"})
+    assert r.status_code == 422 and "detail" in r.json()
+    tid = client.post("/tasks", json={"title": "a"}).json()["id"]
+    assert client.patch(f"/tasks/{tid}", json={"due_date": "2000-01-01"}).status_code == 200
