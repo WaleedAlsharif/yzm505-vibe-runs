@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS products (
     price REAL NOT NULL,
     stock INTEGER NOT NULL,
     created_at TEXT NOT NULL,
-    seller_id INTEGER REFERENCES users(id)
+    seller_id INTEGER REFERENCES users(id),
+    archived_at TEXT
 );
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -92,6 +93,9 @@ def connect() -> sqlite3.Connection:
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)")}
     if "seller_id" not in cols:
         conn.execute("ALTER TABLE products ADD COLUMN seller_id INTEGER REFERENCES users(id)")
+        conn.commit()
+    if "archived_at" not in cols:
+        conn.execute("ALTER TABLE products ADD COLUMN archived_at TEXT")
         conn.commit()
     order_cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)")}
     if "subtotal" not in order_cols:
@@ -262,9 +266,14 @@ def _is_admin(conn: sqlite3.Connection, user_id: int) -> bool:
     return row is not None and row["username"] == admin
 
 
-def _get(conn: sqlite3.Connection, product_id: int, owner_id: Optional[int] = None) -> sqlite3.Row:
+def _get(
+    conn: sqlite3.Connection,
+    product_id: int,
+    owner_id: Optional[int] = None,
+    archived: bool = False,
+) -> sqlite3.Row:
     row = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
-    if row is None:
+    if row is None or (row["archived_at"] is not None) != archived:
         raise HTTPException(status_code=404, detail="Product not found")
     if (
         owner_id is not None
@@ -367,7 +376,7 @@ def list_products(
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ):
-    where, params = [], []
+    where, params = ["archived_at IS NULL"], []
     if q:
         where.append("(contains_ci(name, ?) OR contains_ci(description, ?))")
         params += [q, q]
@@ -382,7 +391,7 @@ def list_products(
     if seller_id is not None:
         where.append("seller_id = ?")
         params.append(seller_id)
-    clause = f" WHERE {' AND '.join(where)}" if where else ""
+    clause = f" WHERE {' AND '.join(where)}"
     order = {
         "price_asc": "price ASC, id ASC",
         "price_desc": "price DESC, id ASC",
@@ -396,6 +405,26 @@ def list_products(
         ).fetchall()
     response.headers["X-Total-Count"] = str(total)
     return [dict(r) for r in rows]
+
+
+@app.get("/products/archived", response_model=list[Product])
+def list_archived_products(user_id: int = Depends(current_user_id)):
+    with closing(connect()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM products WHERE seller_id = ? AND archived_at IS NOT NULL "
+            "ORDER BY archived_at DESC, id DESC",
+            (user_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+@app.post("/products/{product_id}/restore", response_model=Product)
+def restore_product(product_id: int, user_id: int = Depends(current_user_id)):
+    with closing(connect()) as conn:
+        _get(conn, product_id, user_id, archived=True)
+        conn.execute("UPDATE products SET archived_at = NULL WHERE id = ?", (product_id,))
+        conn.commit()
+        return dict(_get(conn, product_id))
 
 
 @app.get("/products/{product_id}", response_model=Product)
@@ -440,13 +469,14 @@ def create_order(body: OrderCreate, user_id: int = Depends(current_user_id)):
                 percent = d["percent"]
             prices = {}
             for pid in wanted:
-                row = conn.execute("SELECT price FROM products WHERE id = ?", (pid,)).fetchone()
+                row = conn.execute("SELECT price FROM products WHERE id = ? AND archived_at IS NULL", (pid,)).fetchone()
                 if row is None:
                     raise HTTPException(status_code=422, detail=f"Unknown product {pid}")
                 prices[pid] = row["price"]
             for pid, qty in wanted.items():
                 cur = conn.execute(
-                    "UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?",
+                    "UPDATE products SET stock = stock - ? "
+                    "WHERE id = ? AND stock >= ? AND archived_at IS NULL",
                     (qty, pid, qty),
                 )
                 if cur.rowcount != 1:
@@ -499,12 +529,10 @@ def delete_product(product_id: int, user_id: int = Depends(current_user_id)):
         conn.execute("BEGIN IMMEDIATE")
         try:
             _get(conn, product_id, user_id)
-            sold = conn.execute(
-                "SELECT 1 FROM order_items WHERE product_id = ? LIMIT 1", (product_id,)
-            ).fetchone()
-            if sold is not None:
-                raise HTTPException(status_code=409, detail="Product appears in an order")
-            conn.execute("DELETE FROM products WHERE id = ?", (product_id,))
+            conn.execute(
+                "UPDATE products SET archived_at = ? WHERE id = ?",
+                (datetime.now(timezone.utc).isoformat(), product_id),
+            )
             conn.commit()
         except BaseException:
             conn.rollback()

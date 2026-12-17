@@ -132,10 +132,38 @@ def test_half_up_rounding(client):
     assert (o["tax"], o["total"]) == (0.05, 0.30)
 
 
-def test_sold_product_cannot_be_deleted(client):
+def test_sold_product_can_be_archived(client):
     a = _product(client, 1, 3)
-    b = _product(client, 1, 3)
-    client.post("/orders", json={"items": [{"product_id": a["id"], "quantity": 1}]})
-    assert client.delete(f"/products/{a['id']}").status_code == 409
+    order = client.post("/orders", json={"items": [{"product_id": a["id"], "quantity": 1}]}).json()
+    assert client.delete(f"/products/{a['id']}").status_code == 204
+    assert client.get(f"/products/{a['id']}").status_code == 404
+    assert client.get("/orders").json() == [order]
+    assert client.get(f"/orders/{order['id']}").json() == order
+    r = client.post("/orders", json={"items": [{"product_id": a["id"], "quantity": 1}]})
+    assert r.status_code == 422
+    assert client.get("/orders").json() == [order]
+
+
+def test_archive_and_restore(client):
+    a = _product(client, 1, 3, "a")
+    b = _product(client, 2, 3, "b")
+    assert client.delete(f"/products/{a['id']}").status_code == 204
+    assert [p["id"] for p in client.get("/products").json()] == [b["id"]]
+    assert client.get("/products", headers=client.headers).headers["X-Total-Count"] == "1"
+    assert client.patch(f"/products/{a['id']}", json={"stock": 1}).status_code == 404
+    assert client.delete(f"/products/{a['id']}").status_code == 404
+    assert [p["id"] for p in client.get("/products/archived").json()] == [a["id"]]
+
+    other = TestClient(client.app)
+    h = login(other, "carol")
+    assert other.get("/products/archived", headers=h).json() == []
+    assert other.post(f"/products/{a['id']}/restore", headers=h).status_code == 403
+    assert TestClient(client.app).get("/products/archived").status_code == 401
+
+    assert client.post(f"/products/{b['id']}/restore").status_code == 404
+    assert client.post("/products/999/restore").status_code == 404
+    r = client.post(f"/products/{a['id']}/restore")
+    assert r.status_code == 200 and r.json() == a
+    assert client.get("/products/archived").json() == []
+    assert client.post(f"/products/{a['id']}/restore").status_code == 404
     assert client.get(f"/products/{a['id']}").status_code == 200
-    assert client.delete(f"/products/{b['id']}").status_code == 204
