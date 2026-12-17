@@ -11,7 +11,7 @@ from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Annotated, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, StringConstraints, field_validator, model_validator
 
@@ -261,15 +261,44 @@ def admin_list_users(user_id: int = Depends(current_user_id)):
 
 
 @app.get("/tasks", response_model=list[Task])
-def list_tasks(all: bool = False, user_id: int = Depends(current_user_id)):
+def list_tasks(
+    response: Response,
+    all: bool = False,
+    status: Optional[Status] = None,
+    q: Optional[str] = None,
+    due_before: Optional[date] = None,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    user_id: int = Depends(current_user_id),
+):
     with db() as conn:
+        clauses, params = [], []
         if all:
             if not _is_admin(conn, user_id):
                 raise HTTPException(status_code=403, detail="Admin only")
-            return [dict(r) for r in conn.execute("SELECT * FROM tasks ORDER BY id")]
-        return [dict(r) for r in conn.execute(
-            "SELECT * FROM tasks WHERE user_id = ? ORDER BY id", (user_id,)
-        )]
+        else:
+            clauses.append("user_id = ?")
+            params.append(user_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status.value)
+        if q:
+            escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append(
+                "(title LIKE ? ESCAPE '\\' OR COALESCE(description, '') LIKE ? ESCAPE '\\')"
+            )
+            params += [f"%{escaped}%"] * 2
+        if due_before is not None:
+            clauses.append("due_date IS NOT NULL AND due_date < ?")
+            params.append(due_before.isoformat())
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        total = conn.execute(f"SELECT COUNT(*) FROM tasks{where}", params).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT * FROM tasks{where} ORDER BY id LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ).fetchall()
+        response.headers["X-Total-Count"] = str(total)
+        return [dict(r) for r in rows]
 
 
 @app.get("/tasks/{task_id}", response_model=Task)
