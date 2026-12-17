@@ -106,10 +106,25 @@ def test_discount_tax_and_rounding(monkeypatch):
     assert r.status_code == 422 and _stock(a) == stock
 
 
-def test_sold_product_cannot_be_deleted():
-    buyer = _auth("delbuyer")
-    sold, unsold = _product(1, 5), _product(1, 5)
-    client.post("/orders", json={"items": [{"product_id": sold, "quantity": 1}]}, headers=buyer)
-    assert client.delete(f"/products/{sold}", headers=H).status_code == 409
+def test_delete_archives_and_restore():
+    buyer, other = _auth("delbuyer"), _auth("delother")
+    sold = _product(1, 5)
+    r = client.post("/orders", json={"items": [{"product_id": sold, "quantity": 1}]}, headers=buyer)
+    order = r.json()
+    assert client.delete(f"/products/{sold}", headers=H).status_code == 204
+
+    assert client.get(f"/products/{sold}").status_code == 404
+    assert sold not in [p["id"] for p in client.get("/products?limit=100").json()]
+    assert client.patch(f"/products/{sold}", json={"price": 2}, headers=H).status_code == 404
+    assert client.delete(f"/products/{sold}", headers=H).status_code == 404
+    items = [{"product_id": sold, "quantity": 1}]
+    assert client.post("/orders", json={"items": items}, headers=buyer).status_code == 422
+    assert client.get(f"/orders/{order['id']}", headers=buyer).json() == order
+
+    assert [p["id"] for p in client.get("/products/archived", headers=H).json()] == [sold]
+    assert client.get("/products/archived", headers=other).json() == []
+    assert client.post(f"/products/{sold}/restore", headers=other).status_code == 403
+    r = client.post(f"/products/{sold}/restore", headers=H)
+    assert r.status_code == 200 and r.json()["id"] == sold
+    assert client.post(f"/products/{sold}/restore", headers=H).status_code == 404
     assert client.get(f"/products/{sold}").status_code == 200
-    assert client.delete(f"/products/{unsold}", headers=H).status_code == 204

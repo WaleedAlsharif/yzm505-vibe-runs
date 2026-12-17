@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS products (
     price REAL NOT NULL,
     stock INTEGER NOT NULL,
     created_at TEXT NOT NULL,
-    seller_id INTEGER REFERENCES users(id)
+    seller_id INTEGER REFERENCES users(id),
+    archived INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -82,7 +83,9 @@ def get_db():
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)")}
             if "seller_id" not in cols:
                 conn.execute("ALTER TABLE products ADD COLUMN seller_id INTEGER REFERENCES users(id)")
-            order_cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)")}
+            if "archived" not in cols:
+                conn.execute("ALTER TABLE products ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+            order_cols ={r["name"] for r in conn.execute("PRAGMA table_info(orders)")}
             for col, ddl in (
                 ("subtotal", "REAL"),
                 ("discount", "REAL NOT NULL DEFAULT 0"),

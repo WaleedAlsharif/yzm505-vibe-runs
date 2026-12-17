@@ -133,15 +133,17 @@ def admin_list_users(_: int = Depends(require_admin)):
         return [dict(r) for r in rows]
 
 
-def _get_or_404(conn, product_id: int):
-    row = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+def _get_or_404(conn, product_id: int, archived: int = 0):
+    row = conn.execute(
+        "SELECT * FROM products WHERE id = ? AND archived = ?", (product_id, archived)
+    ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Product not found")
     return row
 
 
-def _get_owned(conn, product_id: int, user_id: int):
-    row = _get_or_404(conn, product_id)
+def _get_owned(conn, product_id: int, user_id: int, archived: int = 0):
+    row = _get_or_404(conn, product_id, archived)
     if row["seller_id"] != user_id and not is_admin(user_id):
         raise HTTPException(status_code=403, detail="Not the seller of this product")
     return row
@@ -172,7 +174,7 @@ def list_products(
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ):
-    where, params = [], []
+    where, params = ["archived = 0"], []
     if q:
         escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         where.append("(name LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\')")
@@ -291,7 +293,8 @@ def create_order(body: OrderCreate, user_id: int = Depends(current_user_id)):
             if item.product_id in prices:
                 continue
             row = conn.execute(
-                "SELECT price FROM products WHERE id = ?", (item.product_id,)
+                "SELECT price FROM products WHERE id = ? AND archived = 0",
+                (item.product_id,),
             ).fetchone()
             if row is None:
                 raise HTTPException(
@@ -310,7 +313,7 @@ def create_order(body: OrderCreate, user_id: int = Depends(current_user_id)):
 
         for item in body.items:
             cur = conn.execute(
-                "UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?",
+                "UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ? AND archived = 0",
                 (item.quantity, item.product_id, item.quantity),
             )
             if cur.rowcount != 1:
@@ -361,6 +364,24 @@ def get_order(order_id: int, user_id: int = Depends(current_user_id)):
         return _load_order(conn, row)
 
 
+@app.get("/products/archived", response_model=list[Product])
+def list_archived_products(user_id: int = Depends(current_user_id)):
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM products WHERE archived = 1 AND seller_id = ? ORDER BY id DESC",
+            (user_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+@app.post("/products/{product_id}/restore", response_model=Product)
+def restore_product(product_id: int, user_id: int = Depends(current_user_id)):
+    with get_db() as conn:
+        _get_owned(conn, product_id, user_id, archived=1)
+        conn.execute("UPDATE products SET archived = 0 WHERE id = ?", (product_id,))
+        return dict(_get_or_404(conn, product_id))
+
+
 @app.get("/products/{product_id}", response_model=Product)
 def get_product(product_id: int):
     with get_db() as conn:
@@ -387,9 +408,5 @@ def update_product(
 def delete_product(product_id: int, user_id: int = Depends(current_user_id)):
     with get_db() as conn:
         _get_owned(conn, product_id, user_id)
-        if conn.execute(
-            "SELECT 1 FROM order_items WHERE product_id = ? LIMIT 1", (product_id,)
-        ).fetchone():
-            raise HTTPException(status_code=409, detail="Product appears in an order")
-        conn.execute("DELETE FROM products WHERE id = ?", (product_id,))
+        conn.execute("UPDATE products SET archived = 1 WHERE id = ?", (product_id,))
     return Response(status_code=204)
