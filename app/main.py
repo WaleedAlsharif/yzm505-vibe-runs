@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS bookings (
     status TEXT NOT NULL DEFAULT 'confirmed'
 );
 CREATE INDEX IF NOT EXISTS idx_bookings_room_start ON bookings(room_id, start);
+CREATE TABLE IF NOT EXISTS attendees (
+    booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY (booking_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_attendees_user ON attendees(user_id);
 """
 
 RoomName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
@@ -52,6 +58,7 @@ BuildingName = Annotated[str, StringConstraints(strip_whitespace=True, min_lengt
 BookingTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 MAX_DURATION = timedelta(hours=8)
 MAX_UPCOMING = 5
+Username = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=50)]
 
 TS_FMT = "%Y-%m-%dT%H:%M:%S.%f"
 
@@ -156,6 +163,10 @@ class BookingUpdate(BaseModel):
         return None if v is None else to_utc(v)
 
 
+class AttendeeAdd(BaseModel):
+    username: Username
+
+
 class Booking(BaseModel):
     id: int
     room_id: int
@@ -182,7 +193,6 @@ def booking_out(row: sqlite3.Row) -> Booking:
 
 TOKEN_TTL = timedelta(hours=12)
 bearer = HTTPBearer(auto_error=False)
-Username = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=50)]
 
 
 class Credentials(BaseModel):
@@ -434,6 +444,22 @@ def get_booking_row(
     return row
 
 
+def is_attendee(db: sqlite3.Connection, booking_id: int, user_id: int) -> bool:
+    return db.execute(
+        "SELECT 1 FROM attendees WHERE booking_id = ? AND user_id = ?", (booking_id, user_id)
+    ).fetchone() is not None
+
+
+def get_owned_booking_row(db: sqlite3.Connection, booking_id: int, user_id: int) -> sqlite3.Row:
+    """Owner-only lookup; invited attendees get 403, everyone else 404."""
+    try:
+        return get_booking_row(db, booking_id, user_id)
+    except HTTPException:
+        if is_attendee(db, booking_id, user_id):
+            raise HTTPException(403, "Only the booking owner can do this")
+        raise
+
+
 def check_slot(db, room_id: int, start: datetime, end: datetime, exclude_id: Optional[int] = None):
     if end <= start:
         raise HTTPException(422, "end must be after start")
@@ -485,6 +511,7 @@ def create_booking(
 def list_bookings(
     response: Response,
     all: bool = False,
+    attending: bool = False,
     include_cancelled: bool = False,
     room_id: Optional[int] = None,
     q: Optional[str] = None,
@@ -502,10 +529,12 @@ def list_bookings(
     where, params = [], []
     if not include_cancelled:
         where.append("status != 'cancelled'")
-    if all:
-        if not is_admin(user):
-            raise HTTPException(403, "Admin only")
-    else:
+    if all and not is_admin(user):
+        raise HTTPException(403, "Admin only")
+    if attending:
+        where.append("id IN (SELECT booking_id FROM attendees WHERE user_id = ?)")
+        params.append(user["id"])
+    elif not all:
         where.append("user_id = ?")
         params.append(user["id"])
     if room_id is not None:
@@ -533,7 +562,42 @@ def list_bookings(
 def get_booking(
     booking_id: int, db: sqlite3.Connection = Depends(get_db), user: sqlite3.Row = Depends(current_user)
 ):
-    return booking_out(get_booking_row(db, booking_id, user["id"], include_cancelled=True))
+    try:
+        row = get_booking_row(db, booking_id, user["id"], include_cancelled=True)
+    except HTTPException:
+        if not is_attendee(db, booking_id, user["id"]):
+            raise
+        row = get_booking_row(db, booking_id, None, include_cancelled=True)
+    return booking_out(row)
+
+
+@app.post("/bookings/{booking_id}/attendees", status_code=201)
+def add_attendee(
+    booking_id: int,
+    body: AttendeeAdd,
+    db: sqlite3.Connection = Depends(get_db),
+    user: sqlite3.Row = Depends(current_user),
+):
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        row = get_booking_row(db, booking_id, user["id"], include_cancelled=True)
+        invitee = db.execute("SELECT id, username FROM users WHERE username = ?", (body.username,)).fetchone()
+        if invitee is None:
+            raise HTTPException(404, "User not found")
+        if row["status"] == "cancelled":
+            raise HTTPException(409, "Cannot add attendees to a cancelled booking")
+        if invitee["id"] == user["id"] or is_attendee(db, booking_id, invitee["id"]):
+            raise HTTPException(409, "User is already part of this booking")
+        capacity = get_room_row(db, row["room_id"])["capacity"]
+        count = db.execute("SELECT COUNT(*) FROM attendees WHERE booking_id = ?", (booking_id,)).fetchone()[0]
+        if 1 + count + 1 > capacity:
+            raise HTTPException(409, "Room capacity exceeded")
+        db.execute("INSERT INTO attendees (booking_id, user_id) VALUES (?, ?)", (booking_id, invitee["id"]))
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    return {"booking_id": booking_id, "username": invitee["username"]}
 
 
 @app.patch("/bookings/{booking_id}", response_model=Booking)
@@ -543,7 +607,7 @@ def update_booking(
     db: sqlite3.Connection = Depends(get_db),
     user: sqlite3.Row = Depends(current_user),
 ):
-    row = get_booking_row(db, booking_id, user["id"])
+    row = get_owned_booking_row(db, booking_id, user["id"])
     data = body.model_dump(exclude_unset=True)
     if any(v is None for v in data.values()):
         raise HTTPException(422, "Fields cannot be null")
@@ -572,7 +636,10 @@ def delete_booking(
 ):
     db.execute("BEGIN IMMEDIATE")
     try:
-        row = get_booking_row(db, booking_id, None if is_admin(user) else user["id"])
+        if is_admin(user):
+            row = get_booking_row(db, booking_id, None)
+        else:
+            row = get_owned_booking_row(db, booking_id, user["id"])
         if from_db(row["start"]) <= datetime.now(timezone.utc):
             raise HTTPException(409, "A booking that has already started cannot be cancelled")
         db.execute("UPDATE bookings SET status = 'cancelled' WHERE id = ?", (booking_id,))
