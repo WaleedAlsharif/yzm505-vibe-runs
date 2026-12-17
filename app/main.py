@@ -198,6 +198,22 @@ def current_user(
     return row
 
 
+def is_admin(user: sqlite3.Row) -> bool:
+    admin = os.environ.get("ADMIN_USERNAME")
+    return bool(admin) and user["username"] == admin
+
+
+def require_admin(user: sqlite3.Row = Depends(current_user)) -> sqlite3.Row:
+    if not is_admin(user):
+        raise HTTPException(403, "Admin only")
+    return user
+
+
+@app.get("/admin/users")
+def list_users(db: sqlite3.Connection = Depends(get_db), _: sqlite3.Row = Depends(require_admin)):
+    return [dict(r) for r in db.execute("SELECT id, username FROM users ORDER BY id")]
+
+
 @app.post("/auth/register", status_code=201)
 def register(body: Register, db: sqlite3.Connection = Depends(get_db)):
     try:
@@ -247,7 +263,7 @@ def check_name_free(db, name: str, exclude_id: Optional[int] = None):
         raise HTTPException(409, "A room with that name already exists")
 
 
-@app.post("/rooms", response_model=Room, status_code=201, dependencies=[Depends(current_user)])
+@app.post("/rooms", response_model=Room, status_code=201, dependencies=[Depends(require_admin)])
 def create_room(body: RoomCreate, db: sqlite3.Connection = Depends(get_db)):
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -272,7 +288,7 @@ def get_room(room_id: int, db: sqlite3.Connection = Depends(get_db)):
     return dict(get_room_row(db, room_id))
 
 
-@app.patch("/rooms/{room_id}", response_model=Room, dependencies=[Depends(current_user)])
+@app.patch("/rooms/{room_id}", response_model=Room, dependencies=[Depends(require_admin)])
 def update_room(room_id: int, body: RoomUpdate, db: sqlite3.Connection = Depends(get_db)):
     row = get_room_row(db, room_id)
     data = body.model_dump(exclude_unset=True)
@@ -291,7 +307,7 @@ def update_room(room_id: int, body: RoomUpdate, db: sqlite3.Connection = Depends
     return dict(get_room_row(db, room_id))
 
 
-@app.delete("/rooms/{room_id}", status_code=204, dependencies=[Depends(current_user)])
+@app.delete("/rooms/{room_id}", status_code=204, dependencies=[Depends(require_admin)])
 def delete_room(room_id: int, db: sqlite3.Connection = Depends(get_db)):
     get_room_row(db, room_id)
     db.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
@@ -348,8 +364,17 @@ def create_booking(
 
 
 @app.get("/bookings", response_model=list[Booking])
-def list_bookings(db: sqlite3.Connection = Depends(get_db), user: sqlite3.Row = Depends(current_user)):
-    rows = db.execute("SELECT * FROM bookings WHERE user_id = ? ORDER BY id", (user["id"],))
+def list_bookings(
+    all: bool = False,
+    db: sqlite3.Connection = Depends(get_db),
+    user: sqlite3.Row = Depends(current_user),
+):
+    if all:
+        if not is_admin(user):
+            raise HTTPException(403, "Admin only")
+        rows = db.execute("SELECT * FROM bookings ORDER BY id")
+    else:
+        rows = db.execute("SELECT * FROM bookings WHERE user_id = ? ORDER BY id", (user["id"],))
     return [booking_out(r) for r in rows]
 
 
@@ -392,7 +417,11 @@ def update_booking(
 def delete_booking(
     booking_id: int, db: sqlite3.Connection = Depends(get_db), user: sqlite3.Row = Depends(current_user)
 ):
-    get_booking_row(db, booking_id, user["id"])
+    if is_admin(user):
+        if db.execute("SELECT 1 FROM bookings WHERE id = ?", (booking_id,)).fetchone() is None:
+            raise HTTPException(404, "Booking not found")
+    else:
+        get_booking_row(db, booking_id, user["id"])
     db.execute("DELETE FROM bookings WHERE id = ?", (booking_id,))
     db.commit()
     return Response(status_code=204)

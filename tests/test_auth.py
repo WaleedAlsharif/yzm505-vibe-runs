@@ -9,6 +9,7 @@ from app.main import app
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 't.db'}")
+    monkeypatch.setenv("ADMIN_USERNAME", "root")
     return TestClient(app)
 
 
@@ -37,7 +38,7 @@ def test_requires_token(client):
 
 def test_bookings_isolated(client):
     a, b = login(client, "ann"), login(client, "bob")
-    room = client.post("/rooms", json={"name": "R", "capacity": 4}, headers=a).json()
+    room = client.post("/rooms", json={"name": "R", "capacity": 4}, headers=login(client, "root")).json()
     assert client.get("/rooms", headers=b).json() == [room]
     s = datetime.now(timezone.utc) + timedelta(days=1)
     body = {"room_id": room["id"], "title": "t", "start": s.isoformat(), "end": (s + timedelta(hours=1)).isoformat()}
@@ -50,3 +51,28 @@ def test_bookings_isolated(client):
     assert client.patch(f"/bookings/{i}", json={"title": "x"}, headers=b).status_code == 404
     assert client.delete(f"/bookings/{i}", headers=b).status_code == 404
     assert client.delete(f"/bookings/{i}", headers=a).status_code == 204
+
+
+def test_admin(client):
+    root, a = login(client, "root"), login(client, "ann")
+    assert client.post("/rooms", json={"name": "R", "capacity": 4}, headers=a).status_code == 403
+    room = client.post("/rooms", json={"name": "R", "capacity": 4}, headers=root).json()
+    rid = room["id"]
+    assert client.get(f"/rooms/{rid}", headers=a).status_code == 200
+    assert client.patch(f"/rooms/{rid}", json={"capacity": 5}, headers=a).status_code == 403
+    assert client.patch(f"/rooms/{rid}", json={"capacity": 5}, headers=root).status_code == 200
+    assert client.delete(f"/rooms/{rid}", headers=a).status_code == 403
+
+    assert client.get("/admin/users", headers=a).status_code == 403
+    users = client.get("/admin/users", headers=root).json()
+    assert {u["username"] for u in users} == {"root", "ann"} and all(set(u) == {"id", "username"} for u in users)
+
+    s = datetime.now(timezone.utc) + timedelta(days=1)
+    body = {"room_id": rid, "title": "t", "start": s.isoformat(), "end": (s + timedelta(hours=1)).isoformat()}
+    i = client.post("/bookings", json=body, headers=a).json()["id"]
+    assert client.get("/bookings?all=true", headers=a).status_code == 403
+    assert len(client.get("/bookings?all=true", headers=root).json()) == 1
+    assert client.get("/bookings", headers=root).json() == []
+    assert client.delete("/bookings/999", headers=root).status_code == 404
+    assert client.delete(f"/bookings/{i}", headers=root).status_code == 204
+    assert client.delete(f"/rooms/{rid}", headers=root).status_code == 204
