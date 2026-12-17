@@ -8,7 +8,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Response
@@ -49,7 +49,13 @@ CREATE TABLE IF NOT EXISTS orders (
     user_id INTEGER NOT NULL REFERENCES users(id),
     total REAL NOT NULL,
     status TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    discount_percent INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS discounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL UNIQUE,
+    percent INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS order_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -138,6 +144,9 @@ def get_db():
     columns = [r["name"] for r in conn.execute("PRAGMA table_info(products)")]
     if "seller_id" not in columns:
         conn.execute("ALTER TABLE products ADD COLUMN seller_id INTEGER REFERENCES users(id)")
+    order_columns = [r["name"] for r in conn.execute("PRAGMA table_info(orders)")]
+    if "discount_percent" not in order_columns:
+        conn.execute("ALTER TABLE orders ADD COLUMN discount_percent INTEGER NOT NULL DEFAULT 0")
     try:
         yield conn
         conn.commit()
@@ -184,6 +193,18 @@ class OrderItemIn(BaseModel):
 
 class OrderCreate(BaseModel):
     items: Annotated[list[OrderItemIn], Field(min_length=1)]
+    discount_code: Optional[str] = None
+
+
+class DiscountCreate(BaseModel):
+    code: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+    percent: Annotated[StrictInt, Field(ge=1, le=90)]
+
+
+class Discount(BaseModel):
+    id: int
+    code: str
+    percent: int
 
 
 class OrderItem(BaseModel):
@@ -195,6 +216,9 @@ class OrderItem(BaseModel):
 class Order(BaseModel):
     id: int
     items: list[OrderItem]
+    subtotal: float
+    discount: float
+    tax: float
     total: float
     status: str
     created_at: str
@@ -366,15 +390,48 @@ def list_products(
     return [dict(r) for r in rows]
 
 
+CENT = Decimal("0.01")
+TAX_RATE = Decimal("0.18")
+
+
+def money(value: Decimal) -> Decimal:
+    return value.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def compute_amounts(lines: list[tuple[float, int]], percent: int) -> dict:
+    subtotal = money(sum((Decimal(str(price)) * qty for price, qty in lines), Decimal(0)))
+    discount = money(subtotal * percent / 100)
+    tax = money((subtotal - discount) * TAX_RATE)
+    total = money(subtotal - discount + tax)
+    return {"subtotal": float(subtotal), "discount": float(discount), "tax": float(tax), "total": float(total)}
+
+
+@app.post("/discounts", response_model=Discount, status_code=201)
+def create_discount(
+    body: DiscountCreate,
+    _: sqlite3.Row = Depends(require_admin),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    try:
+        cur = db.execute("INSERT INTO discounts (code, percent) VALUES (?, ?)", (body.code, body.percent))
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="Discount code already exists")
+    return {"id": cur.lastrowid, "code": body.code, "percent": body.percent}
+
+
 def order_json(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
-    items = db.execute(
-        "SELECT product_id, quantity, unit_price FROM order_items WHERE order_id = ? ORDER BY id",
-        (row["id"],),
-    )
+    items = [
+        dict(i)
+        for i in db.execute(
+            "SELECT product_id, quantity, unit_price FROM order_items WHERE order_id = ? ORDER BY id",
+            (row["id"],),
+        )
+    ]
+    amounts = compute_amounts([(i["unit_price"], i["quantity"]) for i in items], row["discount_percent"])
     return {
         "id": row["id"],
-        "items": [dict(i) for i in items],
-        "total": row["total"],
+        "items": items,
+        **amounts,
         "status": row["status"],
         "created_at": row["created_at"],
     }
@@ -386,6 +443,13 @@ def create_order(
     user: sqlite3.Row = Depends(current_user),
     db: sqlite3.Connection = Depends(get_db),
 ):
+    percent = 0
+    if body.discount_code is not None:
+        d = db.execute("SELECT percent FROM discounts WHERE code = ?", (body.discount_code.strip(),)).fetchone()
+        if d is None:
+            raise HTTPException(status_code=422, detail="Unknown discount code")
+        percent = d["percent"]
+
     prices = {}
     for item in body.items:
         if item.product_id not in prices:
@@ -404,11 +468,11 @@ def create_order(
             db.rollback()
             raise HTTPException(status_code=409, detail=f"Insufficient stock for product {item.product_id}")
 
-    total = round(sum(Decimal(str(prices[i.product_id])) * i.quantity for i in body.items), 2)
+    total = compute_amounts([(prices[i.product_id], i.quantity) for i in body.items], percent)["total"]
     now = datetime.now(timezone.utc).isoformat()
     cur = db.execute(
-        "INSERT INTO orders (user_id, total, status, created_at) VALUES (?, ?, 'placed', ?)",
-        (user["id"], float(total), now),
+        "INSERT INTO orders (user_id, total, status, created_at, discount_percent) VALUES (?, ?, 'placed', ?, ?)",
+        (user["id"], total, now, percent),
     )
     db.executemany(
         "INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (?, ?, ?, ?)",
@@ -468,5 +532,7 @@ def delete_product(
     db: sqlite3.Connection = Depends(get_db),
 ):
     fetch_owned(db, product_id, user)
+    if db.execute("SELECT 1 FROM order_items WHERE product_id = ? LIMIT 1", (product_id,)).fetchone():
+        raise HTTPException(status_code=409, detail="Product appears in an order and cannot be deleted")
     db.execute("DELETE FROM products WHERE id = ?", (product_id,))
     return Response(status_code=204)

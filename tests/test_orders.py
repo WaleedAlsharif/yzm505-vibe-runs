@@ -17,7 +17,7 @@ def test_place_order(client):
     r = client.post("/orders", json={"items": items})
     assert r.status_code == 201
     o = r.json()
-    assert o["status"] == "placed" and o["created_at"] and o["total"] == 7.8
+    assert o["status"] == "placed" and o["created_at"] and o["subtotal"] == 7.8 and o["discount"] == 0 and o["tax"] == 1.4 and o["total"] == 9.2
     assert o["items"] == [
         {"product_id": a["id"], "quantity": 3, "unit_price": 1.1},
         {"product_id": b["id"], "quantity": 2, "unit_price": 2.25},
@@ -62,3 +62,28 @@ def test_orders_are_private(client):
     assert anon.get("/orders").status_code == 401
     assert anon.get(f"/orders/{o['id']}").status_code == 401
     assert anon.post("/orders", json={"items": [{"product_id": a["id"], "quantity": 1}]}).status_code == 401
+
+
+def test_discount_and_tax(client, monkeypatch):
+    monkeypatch.setenv("ADMIN_USERNAME", "root")
+    root = auth(client, "root")
+    a = mk(client, 10.05, 10)
+    items = [{"product_id": a["id"], "quantity": 1}]
+    assert client.post("/discounts", json={"code": "X", "percent": 10}).status_code == 403
+    for bad in (0, 91, 5.5, "5"):
+        assert client.post("/discounts", json={"code": "X", "percent": bad}, headers=root).status_code == 422
+    assert client.post("/discounts", json={"code": "SAVE10", "percent": 10}, headers=root).status_code == 201
+    assert client.post("/discounts", json={"code": "SAVE10", "percent": 20}, headers=root).status_code == 409
+    assert client.post("/orders", json={"items": items, "discount_code": "NOPE"}).status_code == 422
+    assert stock(client, a) == 10
+    o = client.post("/orders", json={"items": items, "discount_code": "SAVE10"}).json()
+    assert (o["subtotal"], o["discount"], o["tax"], o["total"]) == (10.05, 1.01, 1.63, 10.67)
+    assert client.get(f"/orders/{o['id']}").json() == o
+
+
+def test_sold_product_cannot_be_deleted(client):
+    a, b = mk(client, 1, 5), mk(client, 1, 5)
+    client.post("/orders", json={"items": [{"product_id": a["id"], "quantity": 1}]})
+    assert client.delete(f"/products/{a['id']}").status_code == 409
+    assert client.get(f"/products/{a['id']}").status_code == 200
+    assert client.delete(f"/products/{b['id']}").status_code == 204
