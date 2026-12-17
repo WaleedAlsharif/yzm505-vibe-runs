@@ -50,6 +50,7 @@ RoomName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1,
 BuildingName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 BookingTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 MAX_DURATION = timedelta(hours=8)
+MAX_UPCOMING = 5
 
 TS_FMT = "%Y-%m-%dT%H:%M:%S.%f"
 
@@ -434,6 +435,15 @@ def check_slot(db, room_id: int, start: datetime, end: datetime, exclude_id: Opt
         raise HTTPException(409, "Room is already booked for that time slot")
 
 
+def check_upcoming_limit(db, user_id: int, exclude_id: Optional[int] = None):
+    count = db.execute(
+        "SELECT COUNT(*) FROM bookings WHERE user_id = ? AND start > ? AND id != ?",
+        (user_id, to_db(datetime.now(timezone.utc)), exclude_id if exclude_id is not None else -1),
+    ).fetchone()[0]
+    if count >= MAX_UPCOMING:
+        raise HTTPException(409, f"You can have at most {MAX_UPCOMING} upcoming bookings")
+
+
 @app.post("/bookings", response_model=Booking, status_code=201)
 def create_booking(
     body: BookingCreate,
@@ -446,6 +456,7 @@ def create_booking(
     db.execute("BEGIN IMMEDIATE")
     try:
         check_slot(db, body.room_id, body.start, body.end)
+        check_upcoming_limit(db, user["id"])
         cur = db.execute(
             'INSERT INTO bookings (user_id, room_id, title, start, "end", created_at) VALUES (?, ?, ?, ?, ?, ?)',
             (user["id"], body.room_id, body.title, to_db(body.start), to_db(body.end),
@@ -527,6 +538,8 @@ def update_booking(
     db.execute("BEGIN IMMEDIATE")
     try:
         check_slot(db, row["room_id"], start, end, exclude_id=booking_id)
+        if start > datetime.now(timezone.utc):
+            check_upcoming_limit(db, user["id"], exclude_id=booking_id)
         db.execute(
             'UPDATE bookings SET title = ?, start = ?, "end" = ? WHERE id = ?',
             (title, to_db(start), to_db(end), booking_id),
