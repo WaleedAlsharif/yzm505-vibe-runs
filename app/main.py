@@ -20,10 +20,15 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS buildings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS rooms (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
-    capacity INTEGER NOT NULL
+    capacity INTEGER NOT NULL,
+    building_id INTEGER REFERENCES buildings(id)
 );
 CREATE TABLE IF NOT EXISTS bookings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -45,6 +50,10 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         # Databases from before accounts existed: old bookings have no owner and stay hidden.
         conn.execute("ALTER TABLE bookings ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_bookings_user ON bookings(user_id)")
+    room_cols = [r[1] for r in conn.execute("PRAGMA table_info(rooms)")]
+    if "building_id" not in room_cols:
+        conn.execute("ALTER TABLE rooms ADD COLUMN building_id INTEGER REFERENCES buildings(id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_rooms_building ON rooms(building_id)")
 
 
 def _db_path() -> str:
@@ -245,20 +254,32 @@ BookingTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_lengt
 MAX_DURATION = timedelta(hours=8)
 
 
+class BuildingIn(BaseModel):
+    name: RoomName
+
+
+class Building(BaseModel):
+    id: int
+    name: str
+
+
 class RoomIn(BaseModel):
     name: RoomName
     capacity: int = Field(ge=1, le=500)
+    building_id: int | None = None
 
 
 class RoomPatch(BaseModel):
     name: RoomName | None = None
     capacity: int | None = Field(default=None, ge=1, le=500)
+    building_id: int | None = None
 
 
 class Room(BaseModel):
     id: int
     name: str
     capacity: int
+    building_id: int | None = None
 
 
 class BookingIn(BaseModel):
@@ -305,15 +326,24 @@ def booking_out(row: sqlite3.Row) -> Booking:
 
 
 def room_out(row: sqlite3.Row) -> Room:
-    return Room(id=row["id"], name=row["name"], capacity=row["capacity"])
+    return Room(
+        id=row["id"], name=row["name"], capacity=row["capacity"], building_id=row["building_id"]
+    )
 
 
 def reject_nulls(patch: BaseModel) -> dict:
     data = patch.model_dump(exclude_unset=True)
     for k, v in data.items():
-        if v is None:
+        if v is None and k != "building_id":
             raise HTTPException(422, f"{k} must not be null")
     return data
+
+
+def check_building(conn, building_id: int | None):
+    if building_id is not None and not conn.execute(
+        "SELECT 1 FROM buildings WHERE id = ?", (building_id,)
+    ).fetchone():
+        raise HTTPException(422, "building_id does not refer to an existing building")
 
 
 def check_unique_name(conn, name: str, exclude_id: int | None):
@@ -353,24 +383,35 @@ def create_room(body: RoomIn, conn: sqlite3.Connection = Depends(get_db)):
     conn.execute("BEGIN IMMEDIATE")
     try:
         check_unique_name(conn, body.name, None)
+        check_building(conn, body.building_id)
         cur = conn.execute(
-            "INSERT INTO rooms (name, capacity) VALUES (?, ?)", (body.name, body.capacity)
+            "INSERT INTO rooms (name, capacity, building_id) VALUES (?, ?, ?)",
+            (body.name, body.capacity, body.building_id),
         )
         conn.execute("COMMIT")
     except BaseException:
         conn.execute("ROLLBACK")
         raise
-    return Room(id=cur.lastrowid, name=body.name, capacity=body.capacity)
+    return Room(
+        id=cur.lastrowid, name=body.name, capacity=body.capacity, building_id=body.building_id
+    )
 
 
 @app.get("/rooms", response_model=list[Room], dependencies=[Depends(current_user)])
-def list_rooms(min_capacity: int | None = None, conn: sqlite3.Connection = Depends(get_db)):
-    if min_capacity is None:
-        rows = conn.execute("SELECT * FROM rooms ORDER BY id")
-    else:
-        rows = conn.execute(
-            "SELECT * FROM rooms WHERE capacity >= ? ORDER BY id", (min_capacity,)
-        )
+def list_rooms(
+    min_capacity: int | None = None,
+    building_id: int | None = None,
+    conn: sqlite3.Connection = Depends(get_db),
+):
+    where, params = [], []
+    if min_capacity is not None:
+        where.append("capacity >= ?")
+        params.append(min_capacity)
+    if building_id is not None:
+        where.append("building_id = ?")
+        params.append(building_id)
+    clause = f"WHERE {' AND '.join(where)}" if where else ""
+    rows = conn.execute(f"SELECT * FROM rooms {clause} ORDER BY id", params)
     return [room_out(r) for r in rows]
 
 
@@ -392,6 +433,8 @@ def update_room(room_id: int, body: RoomPatch, conn: sqlite3.Connection = Depend
             raise HTTPException(404, "Room not found")
         if "name" in data:
             check_unique_name(conn, data["name"], room_id)
+        if "building_id" in data:
+            check_building(conn, data["building_id"])
         if data:
             sets = ", ".join(f"{k} = ?" for k in data)
             conn.execute(f"UPDATE rooms SET {sets} WHERE id = ?", (*data.values(), room_id))
@@ -410,9 +453,55 @@ def delete_room(room_id: int, conn: sqlite3.Connection = Depends(get_db)):
     return Response(status_code=204)
 
 
+# ---------- buildings ----------
+
+@app.post("/buildings", response_model=Building, status_code=201, dependencies=[Depends(require_admin)])
+def create_building(body: BuildingIn, conn: sqlite3.Connection = Depends(get_db)):
+    cur = conn.execute("INSERT INTO buildings (name) VALUES (?)", (body.name,))
+    return Building(id=cur.lastrowid, name=body.name)
+
+
+@app.get("/buildings", response_model=list[Building], dependencies=[Depends(current_user)])
+def list_buildings(conn: sqlite3.Connection = Depends(get_db)):
+    return [
+        Building(id=r["id"], name=r["name"])
+        for r in conn.execute("SELECT * FROM buildings ORDER BY id")
+    ]
+
+
+@app.get("/buildings/{building_id}", response_model=Building, dependencies=[Depends(current_user)])
+def get_building(building_id: int, conn: sqlite3.Connection = Depends(get_db)):
+    row = conn.execute("SELECT * FROM buildings WHERE id = ?", (building_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Building not found")
+    return Building(id=row["id"], name=row["name"])
+
+
+@app.delete("/buildings/{building_id}", status_code=204, dependencies=[Depends(require_admin)])
+def delete_building(
+    building_id: int, force: bool = False, conn: sqlite3.Connection = Depends(get_db)
+):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if not conn.execute("SELECT 1 FROM buildings WHERE id = ?", (building_id,)).fetchone():
+            raise HTTPException(404, "Building not found")
+        has_rooms = conn.execute(
+            "SELECT 1 FROM rooms WHERE building_id = ?", (building_id,)
+        ).fetchone()
+        if has_rooms and not force:
+            raise HTTPException(409, "Building still has rooms; use force=true to delete them too")
+        conn.execute("DELETE FROM rooms WHERE building_id = ?", (building_id,))
+        conn.execute("DELETE FROM buildings WHERE id = ?", (building_id,))
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return Response(status_code=204)
+
+
 # ---------- bookings ----------
 
-@app.post("/bookings", response_model=Booking, status_code=201)
+@app.post("/bookings",response_model=Booking, status_code=201)
 def create_booking(
     body: BookingIn,
     conn: sqlite3.Connection = Depends(get_db),
