@@ -1,14 +1,25 @@
+import base64
+import hashlib
+import hmac
+import json
 import os
+import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Iterator
 
 from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 app = FastAPI(title="Room Booking API")
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS rooms (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -20,10 +31,20 @@ CREATE TABLE IF NOT EXISTS bookings (
     title TEXT NOT NULL,
     start TEXT NOT NULL,
     "end" TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_bookings_room ON bookings(room_id, start, "end");
 """
+
+
+def _init_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(bookings)")]
+    if "user_id" not in cols:
+        # Databases from before accounts existed: old bookings have no owner and stay hidden.
+        conn.execute("ALTER TABLE bookings ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_bookings_user ON bookings(user_id)")
 
 
 def _db_path() -> str:
@@ -47,12 +68,12 @@ def _connect() -> sqlite3.Connection:
             )
             _memory_conn.row_factory = sqlite3.Row
             _memory_conn.execute("PRAGMA foreign_keys = ON")
-            _memory_conn.executescript(SCHEMA)
+            _init_schema(_memory_conn)
         return _memory_conn
     conn = sqlite3.connect(path, timeout=30, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.executescript(SCHEMA)
+    _init_schema(conn)
     return conn
 
 
@@ -63,6 +84,120 @@ def get_db() -> Iterator[sqlite3.Connection]:
     finally:
         if conn is not _memory_conn:
             conn.close()
+
+
+# ---------- auth ----------
+
+# Set SECRET_KEY in production; the random fallback invalidates tokens on restart
+# and differs between worker processes.
+SECRET_KEY = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+TOKEN_TTL = timedelta(hours=24)
+bearer = HTTPBearer(auto_error=False)
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return f"{salt.hex()}${dk.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    salt_hex, dk_hex = stored.split("$")
+    dk = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt_hex), n=2**14, r=8, p=1)
+    return hmac.compare_digest(dk.hex(), dk_hex)
+
+
+_DUMMY_HASH = hash_password("dummy")
+
+
+def _b64(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+def _unb64(s: str) -> bytes:
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def _sign(payload: str) -> str:
+    return _b64(hmac.new(SECRET_KEY.encode(), payload.encode(), hashlib.sha256).digest())
+
+
+def create_token(user_id: int) -> str:
+    exp = int((datetime.now(timezone.utc) + TOKEN_TTL).timestamp())
+    payload = _b64(json.dumps({"sub": user_id, "exp": exp}).encode())
+    return f"{payload}.{_sign(payload)}"
+
+
+def decode_token(token: str) -> int | None:
+    try:
+        payload, sig = token.split(".")
+        if not hmac.compare_digest(sig, _sign(payload)):
+            return None
+        data = json.loads(_unb64(payload))
+        if data["exp"] < datetime.now(timezone.utc).timestamp():
+            return None
+        return int(data["sub"])
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def current_user(
+    creds: HTTPAuthorizationCredentials | None = Depends(bearer),
+    conn: sqlite3.Connection = Depends(get_db),
+) -> int:
+    unauthorized = HTTPException(
+        401, "Not authenticated", headers={"WWW-Authenticate": "Bearer"}
+    )
+    if creds is None:
+        raise unauthorized
+    user_id = decode_token(creds.credentials)
+    if user_id is None or not conn.execute(
+        "SELECT 1 FROM users WHERE id = ?", (user_id,)
+    ).fetchone():
+        raise unauthorized
+    return user_id
+
+
+Username = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50)]
+Password = Annotated[str, StringConstraints(min_length=1, max_length=128)]
+
+
+class Credentials(BaseModel):
+    username: Username
+    password: Password
+
+
+class UserOut(BaseModel):
+    id: int
+    username: str
+
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+@app.post("/auth/register", response_model=UserOut, status_code=201)
+def register(body: Credentials, conn: sqlite3.Connection = Depends(get_db)):
+    try:
+        cur = conn.execute(
+            "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+            (body.username, hash_password(body.password)),
+        )
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "Username already taken")
+    return UserOut(id=cur.lastrowid, username=body.username)
+
+
+@app.post("/auth/login", response_model=Token)
+def login(body: Credentials, conn: sqlite3.Connection = Depends(get_db)):
+    row = conn.execute(
+        "SELECT id, password_hash FROM users WHERE username = ?", (body.username,)
+    ).fetchone()
+    ok = verify_password(body.password, row["password_hash"] if row else _DUMMY_HASH)
+    if not row or not ok:
+        raise HTTPException(401, "Invalid username or password")
+    return Token(access_token=create_token(row["id"]))
 
 
 # ---------- helpers ----------
@@ -188,7 +323,7 @@ def check_slot(conn, room_id: int, start: datetime, end: datetime, exclude_id: i
 
 # ---------- rooms ----------
 
-@app.post("/rooms", response_model=Room, status_code=201)
+@app.post("/rooms", response_model=Room, status_code=201, dependencies=[Depends(current_user)])
 def create_room(body: RoomIn, conn: sqlite3.Connection = Depends(get_db)):
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -203,12 +338,12 @@ def create_room(body: RoomIn, conn: sqlite3.Connection = Depends(get_db)):
     return Room(id=cur.lastrowid, name=body.name, capacity=body.capacity)
 
 
-@app.get("/rooms", response_model=list[Room])
+@app.get("/rooms", response_model=list[Room], dependencies=[Depends(current_user)])
 def list_rooms(conn: sqlite3.Connection = Depends(get_db)):
     return [room_out(r) for r in conn.execute("SELECT * FROM rooms ORDER BY id")]
 
 
-@app.get("/rooms/{room_id}", response_model=Room)
+@app.get("/rooms/{room_id}", response_model=Room, dependencies=[Depends(current_user)])
 def get_room(room_id: int, conn: sqlite3.Connection = Depends(get_db)):
     row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
     if not row:
@@ -216,7 +351,7 @@ def get_room(room_id: int, conn: sqlite3.Connection = Depends(get_db)):
     return room_out(row)
 
 
-@app.patch("/rooms/{room_id}", response_model=Room)
+@app.patch("/rooms/{room_id}", response_model=Room, dependencies=[Depends(current_user)])
 def update_room(room_id: int, body: RoomPatch, conn: sqlite3.Connection = Depends(get_db)):
     data = reject_nulls(body)
     conn.execute("BEGIN IMMEDIATE")
@@ -236,7 +371,7 @@ def update_room(room_id: int, body: RoomPatch, conn: sqlite3.Connection = Depend
     return get_room(room_id, conn)
 
 
-@app.delete("/rooms/{room_id}", status_code=204)
+@app.delete("/rooms/{room_id}", status_code=204, dependencies=[Depends(current_user)])
 def delete_room(room_id: int, conn: sqlite3.Connection = Depends(get_db)):
     cur = conn.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
     if cur.rowcount == 0:
@@ -247,7 +382,11 @@ def delete_room(room_id: int, conn: sqlite3.Connection = Depends(get_db)):
 # ---------- bookings ----------
 
 @app.post("/bookings", response_model=Booking, status_code=201)
-def create_booking(body: BookingIn, conn: sqlite3.Connection = Depends(get_db)):
+def create_booking(
+    body: BookingIn,
+    conn: sqlite3.Connection = Depends(get_db),
+    user_id: int = Depends(current_user),
+):
     if body.start < now_utc():
         raise HTTPException(422, "start must not be in the past")
     conn.execute("BEGIN IMMEDIATE")
@@ -257,8 +396,8 @@ def create_booking(body: BookingIn, conn: sqlite3.Connection = Depends(get_db)):
         check_slot(conn, body.room_id, body.start, body.end, None)
         created = now_utc()
         cur = conn.execute(
-            'INSERT INTO bookings (room_id, title, start, "end", created_at) VALUES (?, ?, ?, ?, ?)',
-            (body.room_id, body.title, fmt(body.start), fmt(body.end), fmt(created)),
+            'INSERT INTO bookings (room_id, title, start, "end", created_at, user_id) VALUES (?, ?, ?, ?, ?, ?)',
+            (body.room_id, body.title, fmt(body.start), fmt(body.end), fmt(created), user_id),
         )
         conn.execute("COMMIT")
     except BaseException:
@@ -275,13 +414,22 @@ def create_booking(body: BookingIn, conn: sqlite3.Connection = Depends(get_db)):
 
 
 @app.get("/bookings", response_model=list[Booking])
-def list_bookings(conn: sqlite3.Connection = Depends(get_db)):
-    return [booking_out(r) for r in conn.execute("SELECT * FROM bookings ORDER BY id")]
+def list_bookings(
+    conn: sqlite3.Connection = Depends(get_db), user_id: int = Depends(current_user)
+):
+    rows = conn.execute("SELECT * FROM bookings WHERE user_id = ? ORDER BY id", (user_id,))
+    return [booking_out(r) for r in rows]
 
 
 @app.get("/bookings/{booking_id}", response_model=Booking)
-def get_booking(booking_id: int, conn: sqlite3.Connection = Depends(get_db)):
-    row = conn.execute("SELECT * FROM bookings WHERE id = ?", (booking_id,)).fetchone()
+def get_booking(
+    booking_id: int,
+    conn: sqlite3.Connection = Depends(get_db),
+    user_id: int = Depends(current_user),
+):
+    row = conn.execute(
+        "SELECT * FROM bookings WHERE id = ? AND user_id = ?", (booking_id, user_id)
+    ).fetchone()
     if not row:
         raise HTTPException(404, "Booking not found")
     return booking_out(row)
@@ -289,12 +437,17 @@ def get_booking(booking_id: int, conn: sqlite3.Connection = Depends(get_db)):
 
 @app.patch("/bookings/{booking_id}", response_model=Booking)
 def update_booking(
-    booking_id: int, body: BookingPatch, conn: sqlite3.Connection = Depends(get_db)
+    booking_id: int,
+    body: BookingPatch,
+    conn: sqlite3.Connection = Depends(get_db),
+    user_id: int = Depends(current_user),
 ):
     data = reject_nulls(body)
     conn.execute("BEGIN IMMEDIATE")
     try:
-        row = conn.execute("SELECT * FROM bookings WHERE id = ?", (booking_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM bookings WHERE id = ? AND user_id = ?", (booking_id, user_id)
+        ).fetchone()
         if not row:
             raise HTTPException(404, "Booking not found")
         start = data.get("start", parse(row["start"]))
@@ -310,12 +463,18 @@ def update_booking(
     except BaseException:
         conn.execute("ROLLBACK")
         raise
-    return get_booking(booking_id, conn)
+    return get_booking(booking_id, conn, user_id)
 
 
 @app.delete("/bookings/{booking_id}", status_code=204)
-def delete_booking(booking_id: int, conn: sqlite3.Connection = Depends(get_db)):
-    cur = conn.execute("DELETE FROM bookings WHERE id = ?", (booking_id,))
+def delete_booking(
+    booking_id: int,
+    conn: sqlite3.Connection = Depends(get_db),
+    user_id: int = Depends(current_user),
+):
+    cur = conn.execute(
+        "DELETE FROM bookings WHERE id = ? AND user_id = ?", (booking_id, user_id)
+    )
     if cur.rowcount == 0:
         raise HTTPException(404, "Booking not found")
     return Response(status_code=204)
