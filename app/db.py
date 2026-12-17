@@ -3,6 +3,11 @@ import sqlite3
 from contextlib import contextmanager
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS rooms (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -34,6 +39,10 @@ def connect():
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript(SCHEMA)
+        # Databases created before accounts existed lack bookings.user_id; those old rows stay ownerless.
+        if not any(c["name"] == "user_id" for c in conn.execute("PRAGMA table_info(bookings)")):
+            conn.execute("ALTER TABLE bookings ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_bookings_user ON bookings(user_id)")
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn

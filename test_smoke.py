@@ -10,6 +10,50 @@ from app.main import app
 c = TestClient(app)
 
 
+def login(name, password="password123"):
+    c.post("/auth/register", json={"username": name, "password": password})
+    tok = c.post("/auth/login", json={"username": name, "password": password}).json()["access_token"]
+    return {"Authorization": f"Bearer {tok}"}
+
+
+c.headers.update(login("main"))
+
+
+def test_auth():
+    r = c.post("/auth/register", json={"username": "bob", "password": "password123"})
+    assert r.status_code == 201 and set(r.json()) == {"id", "username"}
+    assert c.post("/auth/register", json={"username": "bob", "password": "other-pass1"}).status_code == 409
+    assert c.post("/auth/register", json={"username": "x", "password": "short"}).status_code == 422
+    r = c.post("/auth/login", json={"username": "bob", "password": "password123"})
+    assert r.status_code == 200 and r.json()["token_type"] == "bearer"
+    assert c.post("/auth/login", json={"username": "bob", "password": "wrong"}).status_code == 401
+    assert c.post("/auth/login", json={"username": "nobody", "password": "password123"}).status_code == 401
+    anon = TestClient(app)
+    for method, path in [("get", "/rooms"), ("post", "/rooms"), ("get", "/rooms/1"), ("get", "/bookings"),
+                         ("post", "/bookings"), ("get", "/bookings/1"), ("delete", "/bookings/1")]:
+        assert getattr(anon, method)(path).status_code == 401, path
+    bad = {"Authorization": "Bearer garbage"}
+    assert anon.get("/rooms", headers=bad).status_code == 401
+    tampered = {"Authorization": c.headers["Authorization"][:-2] + "xx"}
+    assert anon.get("/bookings", headers=tampered).status_code == 401
+
+
+def test_isolation():
+    rid = c.post("/rooms", json={"name": "Iso", "capacity": 4}).json()["id"]
+    alice, eve = login("alice"), login("eve")
+    b = {"room_id": rid, "title": "mine", "start": "2033-01-01T10:00:00Z", "end": "2033-01-01T11:00:00Z"}
+    bid = c.post("/bookings", json=b, headers=alice).json()["id"]
+    assert [x["id"] for x in c.get("/bookings", headers=alice).json()] == [bid]
+    assert c.get("/bookings", headers=eve).json() == []
+    assert c.get("/rooms", headers=eve).json() == c.get("/rooms", headers=alice).json()
+    assert c.get(f"/bookings/{bid}", headers=eve).status_code == 404
+    assert c.patch(f"/bookings/{bid}", json={"title": "hacked"}, headers=eve).status_code == 404
+    assert c.delete(f"/bookings/{bid}", headers=eve).status_code == 404
+    assert c.get(f"/bookings/{bid}", headers=alice).json()["title"] == "mine"
+    assert c.delete(f"/bookings/{bid}", headers=alice).status_code == 204
+    assert c.delete(f"/rooms/{rid}").status_code == 204
+
+
 def test_flow():
     r = c.post("/rooms", json={"name": "A", "capacity": 4})
     assert r.status_code == 201

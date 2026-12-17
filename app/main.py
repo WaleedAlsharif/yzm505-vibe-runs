@@ -1,12 +1,14 @@
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Optional
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field, StringConstraints, field_validator
 
+from .auth import CurrentUser, current_user, router as auth_router
 from .db import connect
 
 app = FastAPI(title="Room Booking API")
+app.include_router(auth_router)
 
 RoomName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 Capacity = Annotated[int, Field(ge=1, le=500)]
@@ -100,7 +102,10 @@ def _check_room_name(db, name: str, exclude_id: Optional[int] = None):
         raise HTTPException(409, "Room name already exists")
 
 
-@app.post("/rooms", status_code=201, response_model=RoomOut)
+authed = [Depends(current_user)]
+
+
+@app.post("/rooms", status_code=201, response_model=RoomOut, dependencies=authed)
 def create_room(body: RoomIn):
     with connect() as db:
         _check_room_name(db, body.name)
@@ -108,19 +113,19 @@ def create_room(body: RoomIn):
         return {"id": cur.lastrowid, **body.model_dump()}
 
 
-@app.get("/rooms", response_model=list[RoomOut])
+@app.get("/rooms", response_model=list[RoomOut], dependencies=authed)
 def list_rooms():
     with connect() as db:
         return [dict(r) for r in db.execute("SELECT * FROM rooms ORDER BY id")]
 
 
-@app.get("/rooms/{room_id}", response_model=RoomOut)
+@app.get("/rooms/{room_id}", response_model=RoomOut, dependencies=authed)
 def get_room(room_id: int):
     with connect() as db:
         return dict(_get_room(db, room_id))
 
 
-@app.patch("/rooms/{room_id}", response_model=RoomOut)
+@app.patch("/rooms/{room_id}", response_model=RoomOut, dependencies=authed)
 def patch_room(room_id: int, body: RoomPatch):
     with connect() as db:
         room = dict(_get_room(db, room_id))
@@ -130,7 +135,7 @@ def patch_room(room_id: int, body: RoomPatch):
         return room
 
 
-@app.delete("/rooms/{room_id}", status_code=204)
+@app.delete("/rooms/{room_id}", status_code=204, dependencies=authed)
 def delete_room(room_id: int):
     with connect() as db:
         _get_room(db, room_id)
@@ -153,43 +158,43 @@ def _check_slot(db, room_id: int, start: datetime, end: datetime, exclude_id: Op
         raise HTTPException(409, "Room is already booked for an overlapping time slot")
 
 
-def _get_booking(db, booking_id: int):
-    row = db.execute("SELECT * FROM bookings WHERE id = ?", (booking_id,)).fetchone()
+def _get_booking(db, booking_id: int, user_id: int):
+    row = db.execute("SELECT * FROM bookings WHERE id = ? AND user_id = ?", (booking_id, user_id)).fetchone()
     if row is None:
         raise HTTPException(404, "Booking not found")
     return row
 
 
 @app.post("/bookings", status_code=201, response_model=BookingOut)
-def create_booking(body: BookingIn):
+def create_booking(body: BookingIn, user_id: CurrentUser):
     with connect() as db:
         _get_room(db, body.room_id)
         if body.start < datetime.now(timezone.utc):
             raise HTTPException(422, "start cannot be in the past")
         _check_slot(db, body.room_id, body.start, body.end)
         cur = db.execute(
-            'INSERT INTO bookings (room_id, title, start, "end", created_at) VALUES (?, ?, ?, ?, ?)',
-            (body.room_id, body.title, ser(body.start), ser(body.end), ser(datetime.now(timezone.utc))),
+            'INSERT INTO bookings (room_id, user_id, title, start, "end", created_at) VALUES (?, ?, ?, ?, ?, ?)',
+            (body.room_id, user_id, body.title, ser(body.start), ser(body.end), ser(datetime.now(timezone.utc))),
         )
-        return booking_out(_get_booking(db, cur.lastrowid))
+        return booking_out(_get_booking(db, cur.lastrowid, user_id))
 
 
 @app.get("/bookings", response_model=list[BookingOut])
-def list_bookings():
+def list_bookings(user_id: CurrentUser):
     with connect() as db:
-        return [booking_out(r) for r in db.execute("SELECT * FROM bookings ORDER BY id")]
+        return [booking_out(r) for r in db.execute("SELECT * FROM bookings WHERE user_id = ? ORDER BY id", (user_id,))]
 
 
 @app.get("/bookings/{booking_id}", response_model=BookingOut)
-def get_booking(booking_id: int):
+def get_booking(booking_id: int, user_id: CurrentUser):
     with connect() as db:
-        return booking_out(_get_booking(db, booking_id))
+        return booking_out(_get_booking(db, booking_id, user_id))
 
 
 @app.patch("/bookings/{booking_id}", response_model=BookingOut)
-def patch_booking(booking_id: int, body: BookingPatch):
+def patch_booking(booking_id: int, body: BookingPatch, user_id: CurrentUser):
     with connect() as db:
-        cur = booking_out(_get_booking(db, booking_id))
+        cur = booking_out(_get_booking(db, booking_id, user_id))
         data = body.model_dump(exclude_none=True)
         title = data.get("title", cur.title)
         start = data.get("start", cur.start)
@@ -199,12 +204,12 @@ def patch_booking(booking_id: int, body: BookingPatch):
             'UPDATE bookings SET title = ?, start = ?, "end" = ? WHERE id = ?',
             (title, ser(start), ser(end), booking_id),
         )
-        return booking_out(_get_booking(db, booking_id))
+        return booking_out(_get_booking(db, booking_id, user_id))
 
 
 @app.delete("/bookings/{booking_id}", status_code=204)
-def delete_booking(booking_id: int):
+def delete_booking(booking_id: int, user_id: CurrentUser):
     with connect() as db:
-        _get_booking(db, booking_id)
+        _get_booking(db, booking_id, user_id)
         db.execute("DELETE FROM bookings WHERE id = ?", (booking_id,))
     return Response(status_code=204)
