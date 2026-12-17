@@ -144,6 +144,8 @@ def get_db():
     columns = [r["name"] for r in conn.execute("PRAGMA table_info(products)")]
     if "seller_id" not in columns:
         conn.execute("ALTER TABLE products ADD COLUMN seller_id INTEGER REFERENCES users(id)")
+    if "archived_at" not in columns:
+        conn.execute("ALTER TABLE products ADD COLUMN archived_at TEXT")
     order_columns = [r["name"] for r in conn.execute("PRAGMA table_info(orders)")]
     if "discount_percent" not in order_columns:
         conn.execute("ALTER TABLE orders ADD COLUMN discount_percent INTEGER NOT NULL DEFAULT 0")
@@ -257,7 +259,7 @@ app = FastAPI(title="Mini Shop")
 
 
 def fetch(db: sqlite3.Connection, product_id: int) -> sqlite3.Row:
-    row = db.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+    row = db.execute("SELECT * FROM products WHERE id = ? AND archived_at IS NULL", (product_id,)).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Product not found")
     return row
@@ -360,7 +362,7 @@ def list_products(
     offset: int = Query(0, ge=0),
     db: sqlite3.Connection = Depends(get_db),
 ):
-    where, params = [], []
+    where, params = ["archived_at IS NULL"], []
     if q:
         where.append("(contains(name, ?) OR contains(description, ?))")
         params += [q, q]
@@ -375,7 +377,7 @@ def list_products(
     if seller_id is not None:
         where.append("seller_id = ?")
         params.append(seller_id)
-    clause = f"WHERE {' AND '.join(where)}" if where else ""
+    clause = f"WHERE {' AND '.join(where)}"
     order = {
         "price_asc": "price ASC, id ASC",
         "price_desc": "price DESC, id DESC",
@@ -453,7 +455,8 @@ def create_order(
     prices = {}
     for item in body.items:
         if item.product_id not in prices:
-            row = db.execute("SELECT price FROM products WHERE id = ?", (item.product_id,)).fetchone()
+            row = db.execute("SELECT price FROM products WHERE id = ? AND archived_at IS NULL", (item.product_id,)
+            ).fetchone()
             if row is None:
                 raise HTTPException(status_code=422, detail=f"Unknown product {item.product_id}")
             prices[item.product_id] = row["price"]
@@ -505,6 +508,33 @@ def get_order(
     return order_json(db, row)
 
 
+@app.get("/products/archived", response_model=list[Product])
+def list_archived_products(
+    user: sqlite3.Row = Depends(current_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    rows = db.execute(
+        "SELECT * FROM products WHERE seller_id = ? AND archived_at IS NOT NULL ORDER BY archived_at DESC, id DESC",
+        (user["id"],),
+    )
+    return [dict(r) for r in rows]
+
+
+@app.post("/products/{product_id}/restore", response_model=Product)
+def restore_product(
+    product_id: int,
+    user: sqlite3.Row = Depends(current_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    cur = db.execute(
+        "UPDATE products SET archived_at = NULL WHERE id = ? AND seller_id = ? AND archived_at IS NOT NULL",
+        (product_id, user["id"]),
+    )
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Product not found")
+    return dict(fetch(db, product_id))
+
+
 @app.get("/products/{product_id}", response_model=Product)
 def get_product(product_id: int, db: sqlite3.Connection = Depends(get_db)):
     return dict(fetch(db, product_id))
@@ -532,7 +562,8 @@ def delete_product(
     db: sqlite3.Connection = Depends(get_db),
 ):
     fetch_owned(db, product_id, user)
-    if db.execute("SELECT 1 FROM order_items WHERE product_id = ? LIMIT 1", (product_id,)).fetchone():
-        raise HTTPException(status_code=409, detail="Product appears in an order and cannot be deleted")
-    db.execute("DELETE FROM products WHERE id = ?", (product_id,))
+    db.execute(
+        "UPDATE products SET archived_at = ? WHERE id = ?",
+        (datetime.now(timezone.utc).isoformat(), product_id),
+    )
     return Response(status_code=204)

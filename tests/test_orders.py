@@ -81,9 +81,24 @@ def test_discount_and_tax(client, monkeypatch):
     assert client.get(f"/orders/{o['id']}").json() == o
 
 
-def test_sold_product_cannot_be_deleted(client):
+def test_delete_archives_and_restores(client):
     a, b = mk(client, 1, 5), mk(client, 1, 5)
-    client.post("/orders", json={"items": [{"product_id": a["id"], "quantity": 1}]})
-    assert client.delete(f"/products/{a['id']}").status_code == 409
+    o = client.post("/orders", json={"items": [{"product_id": a["id"], "quantity": 1}]}).json()
+    assert client.delete(f"/products/{a['id']}").status_code == 204
+    assert client.delete(f"/products/{a['id']}").status_code == 404
+    assert client.get(f"/products/{a['id']}").status_code == 404
+    assert [p["id"] for p in client.get("/products").json()] == [b["id"]]
+    assert client.get("/products", params={"seller_id": a["seller_id"]}).headers["X-Total-Count"] == "1"
+    assert client.patch(f"/products/{a['id']}", json={"name": "x"}).status_code == 404
+    assert client.post("/orders", json={"items": [{"product_id": a["id"], "quantity": 1}]}).status_code == 422
+    assert client.get(f"/orders/{o['id']}").json() == o
+    assert [p["id"] for p in client.get("/products/archived").json()] == [a["id"]]
+    bob = auth(client, "bob")
+    assert client.get("/products/archived", headers=bob).json() == []
+    assert client.post(f"/products/{a['id']}/restore", headers=bob).status_code == 404
+    assert client.post(f"/products/{b['id']}/restore").status_code == 404
+    assert client.post("/products/999/restore").status_code == 404
+    r = client.post(f"/products/{a['id']}/restore")
+    assert r.status_code == 200 and r.json()["id"] == a["id"]
     assert client.get(f"/products/{a['id']}").status_code == 200
-    assert client.delete(f"/products/{b['id']}").status_code == 204
+    assert client.get("/products/archived").json() == []
