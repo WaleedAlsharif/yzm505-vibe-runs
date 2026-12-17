@@ -3,10 +3,19 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from decimal import Decimal
+from typing import Annotated, Optional
 
 from fastapi import FastAPI, HTTPException, Response
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StringConstraints,
+    model_validator,
+)
 
 app = FastAPI(title="Mini Shop API")
 
@@ -40,20 +49,33 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+def _check_price(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ValueError("price must be a number")
+    if Decimal(str(v)).as_tuple().exponent < -2:
+        raise ValueError("price must have at most 2 decimal places")
+    return v
+
+
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+Price = Annotated[float, BeforeValidator(_check_price), Field(gt=0, le=100000)]
+Stock = Annotated[StrictInt, Field(ge=0)]
+
+
 class ProductCreate(BaseModel):
-    name: str = Field(min_length=1)
+    name: Name
     description: Optional[str] = None
-    price: float = Field(ge=0)
-    stock: int = Field(ge=0)
+    price: Price
+    stock: Stock
 
 
 class ProductUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: Optional[str] = Field(default=None, min_length=1)
+    name: Optional[Name] = None
     description: Optional[str] = None
-    price: Optional[float] = Field(default=None, ge=0)
-    stock: Optional[int] = Field(default=None, ge=0)
+    price: Optional[Price] = None
+    stock: Optional[Stock] = None
 
     @model_validator(mode="after")
     def no_null_required_fields(self):
