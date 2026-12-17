@@ -108,3 +108,22 @@ def test_only_seller_can_modify(client):
     assert q["seller_id"] != p["seller_id"]
     assert client.patch(f"/products/{q['id']}", json={"name": "y"}, headers=bob).status_code == 200
     assert client.delete(f"/products/{q['id']}", headers=bob).status_code == 204
+
+
+def test_admin(client, monkeypatch):
+    monkeypatch.setenv("ADMIN_USERNAME", "root")
+    p = client.post("/products", json={"name": "Mug", "price": 1}).json()
+    assert client.get("/admin/users").status_code == 403
+    root = auth(client, "root")
+    r = client.get("/admin/users", headers=root)
+    assert r.status_code == 200
+    assert r.json() == [{"id": 1, "username": "alice"}, {"id": 2, "username": "root"}]
+    assert TestClient(client.app).get("/admin/users").status_code == 401
+    assert client.patch(f"/products/{p['id']}", json={"name": "x"}, headers=root).status_code == 200
+    assert client.delete(f"/products/{p['id']}", headers=root).status_code == 204
+
+
+def test_no_admin_when_env_unset(client, monkeypatch):
+    monkeypatch.delenv("ADMIN_USERNAME", raising=False)
+    h = auth(client, "root")
+    assert client.get("/admin/users", headers=h).status_code == 403

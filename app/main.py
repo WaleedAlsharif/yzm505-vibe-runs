@@ -213,9 +213,20 @@ def current_user(
     return user
 
 
+def is_admin(user: sqlite3.Row) -> bool:
+    admin_username = os.environ.get("ADMIN_USERNAME")
+    return bool(admin_username) and user["username"] == admin_username
+
+
+def require_admin(user: sqlite3.Row = Depends(current_user)) -> sqlite3.Row:
+    if not is_admin(user):
+        raise HTTPException(status_code=403, detail="Admin only")
+    return user
+
+
 def fetch_owned(db: sqlite3.Connection, product_id: int, user: sqlite3.Row) -> sqlite3.Row:
     row = fetch(db, product_id)
-    if row["seller_id"] != user["id"]:
+    if row["seller_id"] != user["id"] and not is_admin(user):
         raise HTTPException(status_code=403, detail="Not your product")
     return row
 
@@ -241,6 +252,14 @@ def login(body: Credentials, db: sqlite3.Connection = Depends(get_db)):
             status_code=401, detail="Invalid credentials", headers={"WWW-Authenticate": "Bearer"}
         )
     return {"access_token": create_token(user["id"]), "token_type": "bearer"}
+
+
+@app.get("/admin/users", response_model=list[User])
+def admin_list_users(
+    _: sqlite3.Row = Depends(require_admin),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    return [dict(r) for r in db.execute("SELECT id, username FROM users ORDER BY id")]
 
 
 @app.post("/products", response_model=Product, status_code=201)
