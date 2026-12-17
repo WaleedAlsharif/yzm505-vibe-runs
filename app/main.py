@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 from .auth import CurrentUser, UserOut, current_user, is_admin, require_admin, router as auth_router
@@ -121,9 +121,13 @@ def create_room(body: RoomIn):
 
 
 @app.get("/rooms", response_model=list[RoomOut], dependencies=authed)
-def list_rooms():
+def list_rooms(min_capacity: Optional[int] = None):
     with connect() as db:
-        return [dict(r) for r in db.execute("SELECT * FROM rooms ORDER BY id")]
+        if min_capacity is None:
+            rows = db.execute("SELECT * FROM rooms ORDER BY id")
+        else:
+            rows = db.execute("SELECT * FROM rooms WHERE capacity >= ? ORDER BY id", (min_capacity,))
+        return [dict(r) for r in rows]
 
 
 @app.get("/rooms/{room_id}", response_model=RoomOut, dependencies=authed)
@@ -187,15 +191,44 @@ def create_booking(body: BookingIn, user_id: CurrentUser):
 
 
 @app.get("/bookings", response_model=list[BookingOut])
-def list_bookings(user_id: CurrentUser, all: bool = False):
+def list_bookings(
+    user_id: CurrentUser,
+    response: Response,
+    all: bool = False,
+    room_id: Optional[int] = None,
+    q: Optional[str] = None,
+    from_: Optional[datetime] = Query(None, alias="from"),
+    to: Optional[datetime] = None,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
     if all and not is_admin(user_id):
         raise HTTPException(403, "Admin only")
+    where, params = [], []
+    if not all:
+        where.append("user_id = ?")
+        params.append(user_id)
+    if room_id is not None:
+        where.append("room_id = ?")
+        params.append(room_id)
+    if q:
+        where.append("instr(casefold(title), casefold(?)) > 0")
+        params.append(q)
+    if from_ is not None:
+        where.append('"end" > ?')
+        params.append(ser(from_))
+    if to is not None:
+        where.append("start < ?")
+        params.append(ser(to))
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
     with connect() as db:
-        if all:
-            rows = db.execute("SELECT * FROM bookings ORDER BY id")
-        else:
-            rows = db.execute("SELECT * FROM bookings WHERE user_id = ? ORDER BY id", (user_id,))
-        return [booking_out(r) for r in rows]
+        db.create_function("casefold", 1, lambda s: s.casefold() if s is not None else None)
+        total = db.execute(f"SELECT COUNT(*) FROM bookings{clause}", params).fetchone()[0]
+        rows = db.execute(
+            f"SELECT * FROM bookings{clause} ORDER BY id LIMIT ? OFFSET ?", (*params, limit, offset)
+        ).fetchall()
+    response.headers["X-Total-Count"] = str(total)
+    return [booking_out(r) for r in rows]
 
 
 @app.get("/bookings/{booking_id}", response_model=BookingOut)
