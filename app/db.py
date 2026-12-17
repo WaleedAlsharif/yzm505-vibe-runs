@@ -29,7 +29,15 @@ CREATE TABLE IF NOT EXISTS orders (
     user_id INTEGER NOT NULL REFERENCES users(id),
     total REAL NOT NULL,
     status TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    subtotal REAL,
+    discount REAL NOT NULL DEFAULT 0,
+    tax REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS discounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL UNIQUE,
+    percent INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS order_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,6 +82,14 @@ def get_db():
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)")}
             if "seller_id" not in cols:
                 conn.execute("ALTER TABLE products ADD COLUMN seller_id INTEGER REFERENCES users(id)")
+            order_cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)")}
+            for col, ddl in (
+                ("subtotal", "REAL"),
+                ("discount", "REAL NOT NULL DEFAULT 0"),
+                ("tax", "REAL NOT NULL DEFAULT 0"),
+            ):
+                if col not in order_cols:
+                    conn.execute(f"ALTER TABLE orders ADD COLUMN {col} {ddl}")
             yield conn
             conn.commit()
     except Exception:

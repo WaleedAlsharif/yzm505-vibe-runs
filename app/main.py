@@ -1,6 +1,6 @@
 import sqlite3
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Response
@@ -211,6 +211,42 @@ class OrderItemIn(BaseModel):
 
 class OrderCreate(BaseModel):
     items: Annotated[list[OrderItemIn], Field(min_length=1)]
+    discount_code: Optional[Annotated[str, Field(strict=True)]] = None
+
+
+class DiscountCreate(BaseModel):
+    code: Annotated[str, Field(strict=True)]
+    percent: Annotated[int, Field(strict=True, ge=1, le=90)]
+
+    @field_validator("code")
+    @classmethod
+    def _strip_code(cls, v: str) -> str:
+        v = v.strip()
+        if not 1 <= len(v) <= 64:
+            raise ValueError("code must be 1 to 64 characters after trimming")
+        return v
+
+
+class DiscountOut(BaseModel):
+    code: str
+    percent: int
+
+
+@app.post("/discounts", response_model=DiscountOut, status_code=201)
+def create_discount(body: DiscountCreate, _: int = Depends(require_admin)):
+    try:
+        with get_db() as conn:
+            conn.execute(
+                "INSERT INTO discounts (code, percent) VALUES (?, ?)",
+                (body.code, body.percent),
+            )
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="Discount code already exists")
+    return {"code": body.code, "percent": body.percent}
+
+
+def _money(d: Decimal) -> Decimal:
+    return d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 class OrderItemOut(BaseModel):
@@ -222,6 +258,9 @@ class OrderItemOut(BaseModel):
 class Order(BaseModel):
     id: int
     items: list[OrderItemOut]
+    subtotal: float
+    discount: float
+    tax: float
     total: float
     status: str
     created_at: str
@@ -235,6 +274,9 @@ def _load_order(conn, row) -> dict:
     return {
         "id": row["id"],
         "items": [dict(i) for i in items],
+        "subtotal": row["total"] if row["subtotal"] is None else row["subtotal"],
+        "discount": row["discount"],
+        "tax": row["tax"],
         "total": row["total"],
         "status": row["status"],
         "created_at": row["created_at"],
@@ -257,6 +299,15 @@ def create_order(body: OrderCreate, user_id: int = Depends(current_user_id)):
                 )
             prices[item.product_id] = row["price"]
 
+        percent = 0
+        if body.discount_code is not None:
+            drow = conn.execute(
+                "SELECT percent FROM discounts WHERE code = ?", (body.discount_code.strip(),)
+            ).fetchone()
+            if drow is None:
+                raise HTTPException(status_code=422, detail="Unknown discount code")
+            percent = drow["percent"]
+
         for item in body.items:
             cur = conn.execute(
                 "UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?",
@@ -268,13 +319,17 @@ def create_order(body: OrderCreate, user_id: int = Depends(current_user_id)):
                     detail=f"Insufficient stock for product {item.product_id}",
                 )
 
-        total = sum(
-            Decimal(repr(prices[i.product_id])) * i.quantity for i in body.items
-        ).quantize(Decimal("0.01"))
+        subtotal = _money(
+            sum(Decimal(repr(prices[i.product_id])) * i.quantity for i in body.items)
+        )
+        discount = _money(subtotal * percent / 100)
+        tax = _money((subtotal - discount) * Decimal("0.18"))
+        total = subtotal - discount + tax
         created_at = datetime.now(timezone.utc).isoformat()
         cur = conn.execute(
-            "INSERT INTO orders (user_id, total, status, created_at) VALUES (?, ?, 'placed', ?)",
-            (user_id, float(total), created_at),
+            "INSERT INTO orders (user_id, subtotal, discount, tax, total, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 'placed', ?)",
+            (user_id, float(subtotal), float(discount), float(tax), float(total), created_at),
         )
         order_id = cur.lastrowid
         conn.executemany(
@@ -332,5 +387,9 @@ def update_product(
 def delete_product(product_id: int, user_id: int = Depends(current_user_id)):
     with get_db() as conn:
         _get_owned(conn, product_id, user_id)
+        if conn.execute(
+            "SELECT 1 FROM order_items WHERE product_id = ? LIMIT 1", (product_id,)
+        ).fetchone():
+            raise HTTPException(status_code=409, detail="Product appears in an order")
         conn.execute("DELETE FROM products WHERE id = ?", (product_id,))
     return Response(status_code=204)
