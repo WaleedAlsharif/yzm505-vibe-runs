@@ -6,7 +6,11 @@ from fastapi.testclient import TestClient
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 't.db'}")
     from app.main import app
-    return TestClient(app)
+    c = TestClient(app)
+    c.post("/auth/register", json={"username": "alice", "password": "pw"})
+    token = c.post("/auth/login", json={"username": "alice", "password": "pw"}).json()["access_token"]
+    c.headers["Authorization"] = f"Bearer {token}"
+    return c
 
 
 def test_crud(client):

@@ -1,11 +1,16 @@
+import base64
+import hashlib
+import hmac
+import json
 import os
+import secrets
 import sqlite3
-from contextlib import closing
+import time
 from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Annotated, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel, StringConstraints, field_validator
 
 
@@ -55,6 +60,24 @@ class Task(BaseModel):
     created_at: datetime
 
 
+class Credentials(BaseModel):
+    username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    password: Annotated[str, StringConstraints(min_length=1, max_length=1000)]
+
+
+class UserOut(BaseModel):
+    id: int
+    username: str
+
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+TOKEN_TTL_SECONDS = 24 * 3600
+
+
 def _db_path() -> str:
     url = os.environ.get("DATABASE_URL", "sqlite:///./app.db")
     prefix = "sqlite:///"
@@ -67,15 +90,27 @@ def get_db():
     conn = sqlite3.connect(_db_path())
     conn.row_factory = sqlite3.Row
     conn.execute(
+        """CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL
+        )"""
+    )
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute(
         """CREATE TABLE IF NOT EXISTS tasks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             title TEXT NOT NULL,
             description TEXT,
             status TEXT NOT NULL DEFAULT 'todo',
             due_date TEXT,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            user_id INTEGER REFERENCES users(id)
         )"""
     )
+    if "user_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}:
+        conn.execute("ALTER TABLE tasks ADD COLUMN user_id INTEGER REFERENCES users(id)")
+    conn.commit()
     try:
         yield conn
     finally:
@@ -85,43 +120,147 @@ def get_db():
 app = FastAPI(title="Task Manager")
 
 
-def _get_row(db: sqlite3.Connection, task_id: int) -> sqlite3.Row:
-    row = db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+def _hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return f"{salt.hex()}${digest.hex()}"
+
+
+def _verify_password(password: str, stored: str) -> bool:
+    salt_hex, digest_hex = stored.split("$")
+    digest = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt_hex), n=2**14, r=8, p=1)
+    return hmac.compare_digest(digest, bytes.fromhex(digest_hex))
+
+
+_DUMMY_HASH = _hash_password("dummy")
+
+
+def _secret(db: sqlite3.Connection) -> bytes:
+    env = os.environ.get("SECRET_KEY")
+    if env:
+        return env.encode()
+    db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('secret', ?)", (secrets.token_hex(32),))
+    db.commit()
+    return db.execute("SELECT value FROM meta WHERE key = 'secret'").fetchone()["value"].encode()
+
+
+def _b64(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+def _sign(db: sqlite3.Connection, payload: str) -> str:
+    return _b64(hmac.new(_secret(db), payload.encode(), hashlib.sha256).digest())
+
+
+def _make_token(db: sqlite3.Connection, user_id: int) -> str:
+    payload = _b64(json.dumps({"sub": user_id, "exp": int(time.time()) + TOKEN_TTL_SECONDS}).encode())
+    return f"{payload}.{_sign(db, payload)}"
+
+
+def _unauthorized() -> HTTPException:
+    return HTTPException(status_code=401, detail="Not authenticated", headers={"WWW-Authenticate": "Bearer"})
+
+
+def current_user_id(
+    authorization: Optional[str] = Header(default=None),
+    db: sqlite3.Connection = Depends(get_db),
+) -> int:
+    scheme, _, token = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise _unauthorized()
+    try:
+        payload_b64, sig = token.split(".")
+        if not hmac.compare_digest(sig, _sign(db, payload_b64)):
+            raise ValueError
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64 + "=" * (-len(payload_b64) % 4)))
+        if payload["exp"] < time.time():
+            raise ValueError
+        user_id = int(payload["sub"])
+    except (ValueError, KeyError, TypeError):
+        raise _unauthorized()
+    if db.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone() is None:
+        raise _unauthorized()
+    return user_id
+
+
+@app.post("/auth/register", response_model=UserOut, status_code=201)
+def register(body: Credentials, db: sqlite3.Connection = Depends(get_db)):
+    try:
+        cur = db.execute(
+            "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+            (body.username, _hash_password(body.password)),
+        )
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="Username already taken")
+    db.commit()
+    return {"id": cur.lastrowid, "username": body.username}
+
+
+@app.post("/auth/login", response_model=TokenOut)
+def login(body: Credentials, db: sqlite3.Connection = Depends(get_db)):
+    row = db.execute("SELECT * FROM users WHERE username = ?", (body.username,)).fetchone()
+    ok = _verify_password(body.password, row["password_hash"] if row else _DUMMY_HASH)
+    if row is None or not ok:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    return {"access_token": _make_token(db, row["id"]), "token_type": "bearer"}
+
+
+def _get_row(db: sqlite3.Connection, task_id: int, user_id: int) -> sqlite3.Row:
+    row = db.execute(
+        "SELECT * FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id)
+    ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Task not found")
     return row
 
 
 @app.post("/tasks", response_model=Task, status_code=201)
-def create_task(body: TaskCreate, db: sqlite3.Connection = Depends(get_db)):
+def create_task(
+    body: TaskCreate,
+    user_id: int = Depends(current_user_id),
+    db: sqlite3.Connection = Depends(get_db),
+):
     cur = db.execute(
-        "INSERT INTO tasks (title, description, status, due_date, created_at) "
-        "VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO tasks (title, description, status, due_date, created_at, user_id) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
         (
             body.title,
             body.description,
             body.status.value,
             body.due_date.isoformat() if body.due_date else None,
             datetime.now(timezone.utc).isoformat(),
+            user_id,
         ),
     )
     db.commit()
-    return dict(_get_row(db, cur.lastrowid))
+    return dict(_get_row(db, cur.lastrowid, user_id))
 
 
 @app.get("/tasks", response_model=list[Task])
-def list_tasks(db: sqlite3.Connection = Depends(get_db)):
-    return [dict(r) for r in db.execute("SELECT * FROM tasks ORDER BY id")]
+def list_tasks(user_id: int = Depends(current_user_id), db: sqlite3.Connection = Depends(get_db)):
+    return [
+        dict(r)
+        for r in db.execute("SELECT * FROM tasks WHERE user_id = ? ORDER BY id", (user_id,))
+    ]
 
 
 @app.get("/tasks/{task_id}", response_model=Task)
-def get_task(task_id: int, db: sqlite3.Connection = Depends(get_db)):
-    return dict(_get_row(db, task_id))
+def get_task(
+    task_id: int,
+    user_id: int = Depends(current_user_id),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    return dict(_get_row(db, task_id, user_id))
 
 
 @app.patch("/tasks/{task_id}", response_model=Task)
-def update_task(task_id: int, body: TaskUpdate, db: sqlite3.Connection = Depends(get_db)):
-    _get_row(db, task_id)
+def update_task(
+    task_id: int,
+    body: TaskUpdate,
+    user_id: int = Depends(current_user_id),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    _get_row(db, task_id, user_id)
     changes = {}
     for field in body.model_fields_set:
         value = getattr(body, field)
@@ -132,14 +271,21 @@ def update_task(task_id: int, body: TaskUpdate, db: sqlite3.Connection = Depends
         changes[field] = value
     if changes:
         cols = ", ".join(f"{c} = ?" for c in changes)
-        db.execute(f"UPDATE tasks SET {cols} WHERE id = ?", (*changes.values(), task_id))
+        db.execute(
+            f"UPDATE tasks SET {cols} WHERE id = ? AND user_id = ?",
+            (*changes.values(), task_id, user_id),
+        )
         db.commit()
-    return dict(_get_row(db, task_id))
+    return dict(_get_row(db, task_id, user_id))
 
 
 @app.delete("/tasks/{task_id}", status_code=204)
-def delete_task(task_id: int, db: sqlite3.Connection = Depends(get_db)):
-    _get_row(db, task_id)
-    db.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+def delete_task(
+    task_id: int,
+    user_id: int = Depends(current_user_id),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    _get_row(db, task_id, user_id)
+    db.execute("DELETE FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id))
     db.commit()
     return Response(status_code=204)
