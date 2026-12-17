@@ -48,7 +48,16 @@ CREATE TABLE IF NOT EXISTS users (
 )
 """
 
-META_SCHEMA = "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+SHARES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS task_shares (
+    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    permission TEXT NOT NULL,
+    PRIMARY KEY (task_id, user_id)
+)
+"""
+
+META_SCHEMA ="CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
 
 TOKEN_TTL_SECONDS = 24 * 3600
 MAX_IN_PROGRESS = 3
@@ -68,6 +77,11 @@ class Priority(str, Enum):
 
 class SortBy(str, Enum):
     priority = "priority"
+
+
+class Permission(str, Enum):
+    view = "view"
+    edit = "edit"
 
 
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
@@ -128,6 +142,17 @@ class Project(BaseModel):
     name: str
 
 
+class ShareCreate(BaseModel):
+    username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    permission: Permission
+
+
+class Share(BaseModel):
+    task_id: int
+    username: str
+    permission: Permission
+
+
 class Credentials(BaseModel):
     username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
     password: Annotated[str, StringConstraints(min_length=1, max_length=1000)]
@@ -158,6 +183,7 @@ def _connect() -> sqlite3.Connection:
     conn.execute(META_SCHEMA)
     conn.execute(PROJECTS_SCHEMA)
     conn.execute(SCHEMA)
+    conn.execute(SHARES_SCHEMA)
     columns = [r["name"] for r in conn.execute("PRAGMA table_info(tasks)")]
     if "user_id" not in columns:
         conn.execute("ALTER TABLE tasks ADD COLUMN user_id INTEGER REFERENCES users(id)")
@@ -186,6 +212,23 @@ def _check_in_progress_limit(conn: sqlite3.Connection, user_id: int) -> None:
     ).fetchone()[0]
     if count >= MAX_IN_PROGRESS:
         raise HTTPException(409, f"At most {MAX_IN_PROGRESS} tasks can be in_progress at once")
+
+
+def _task_access(conn: sqlite3.Connection, task_id: int, user_id: int):
+    """Return (row, role) with role 'owner', 'edit' or 'view'; (None, None) if no access."""
+    row = conn.execute(
+        "SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL", (task_id,)
+    ).fetchone()
+    if row is None:
+        return None, None
+    if row["user_id"] == user_id:
+        return row, "owner"
+    share = conn.execute(
+        "SELECT permission FROM task_shares WHERE task_id = ? AND user_id = ?", (task_id, user_id)
+    ).fetchone()
+    if share is None:
+        return None, None
+    return row, share["permission"]
 
 
 def _row_to_task(row: sqlite3.Row) -> Task:
@@ -359,6 +402,10 @@ def delete_project(project_id: int, force: bool = False, user_id: int = Depends(
         ).fetchone()[0]
         if count and not force:
             raise HTTPException(409, "Project still has tasks; use force=true to delete them too")
+        conn.execute(
+            "DELETE FROM task_shares WHERE task_id IN (SELECT id FROM tasks WHERE project_id = ?)",
+            (project_id,),
+        )
         conn.execute("DELETE FROM tasks WHERE project_id = ?", (project_id,))
         conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
     return Response(status_code=204)
@@ -394,6 +441,7 @@ def create_task(body: TaskCreate, user_id: int = Depends(current_user_id)):
 def list_tasks(
     response: Response,
     all: bool = False,
+    shared: bool = False,
     status: Optional[Status] = None,
     q: Optional[str] = None,
     due_before: Optional[date] = None,
@@ -405,8 +453,13 @@ def list_tasks(
 ):
     if all and not _is_admin(user_id):
         raise HTTPException(403, "Admin only")
+    if all and shared:
+        raise HTTPException(422, "all and shared cannot be combined")
     where, params = ["deleted_at IS NULL"], []
-    if not all:
+    if shared:
+        where.append("id IN (SELECT task_id FROM task_shares WHERE user_id = ?)")
+        params.append(user_id)
+    elif not all:
         where.append("user_id = ?")
         params.append(user_id)
     if status is not None:
@@ -453,12 +506,32 @@ def list_trash(user_id: int = Depends(current_user_id)):
 @app.get("/tasks/{task_id}", response_model=Task)
 def get_task(task_id: int, user_id: int = Depends(current_user_id)):
     with closing(_connect()) as conn:
-        row = conn.execute(
-            "SELECT * FROM tasks WHERE id = ? AND user_id = ? AND deleted_at IS NULL", (task_id, user_id)
-        ).fetchone()
+        row, _ = _task_access(conn, task_id, user_id)
     if row is None:
         raise HTTPException(404, "Task not found")
     return _row_to_task(row)
+
+
+@app.post("/tasks/{task_id}/share", response_model=Share, status_code=201)
+def share_task(task_id: int, body: ShareCreate, user_id: int = Depends(current_user_id)):
+    with closing(_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row, role = _task_access(conn, task_id, user_id)
+        if role != "owner":
+            raise HTTPException(404, "Task not found")
+        target = conn.execute(
+            "SELECT id, username FROM users WHERE username = ?", (body.username,)
+        ).fetchone()
+        if target is None:
+            raise HTTPException(404, "User not found")
+        if target["id"] == user_id:
+            raise HTTPException(422, "Cannot share a task with yourself")
+        conn.execute(
+            "INSERT INTO task_shares (task_id, user_id, permission) VALUES (?, ?, ?) "
+            "ON CONFLICT(task_id, user_id) DO UPDATE SET permission = excluded.permission",
+            (task_id, target["id"], body.permission.value),
+        )
+    return Share(task_id=task_id, username=target["username"], permission=body.permission)
 
 
 @app.patch("/tasks/{task_id}", response_model=Task)
@@ -473,29 +546,23 @@ def update_task(task_id: int, body: TaskUpdate, user_id: int = Depends(current_u
         changes[name] = value
     with closing(_connect()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        _check_project(conn, changes.get("project_id"), user_id)
+        current, role = _task_access(conn, task_id, user_id)
+        if current is None:
+            raise HTTPException(404, "Task not found")
+        if role == "view":
+            raise HTTPException(403, "Read-only access to this task")
+        owner_id = current["user_id"]
+        _check_project(conn, changes.get("project_id"), owner_id)
         if changes.get("status") == Status.in_progress.value:
-            current = conn.execute(
-                "SELECT status FROM tasks WHERE id = ? AND user_id = ? AND deleted_at IS NULL", (task_id, user_id)
-            ).fetchone()
-            if current is None:
-                raise HTTPException(404, "Task not found")
             if current["status"] != Status.in_progress.value:
-                _check_in_progress_limit(conn, user_id)
+                _check_in_progress_limit(conn, owner_id)
         if changes:
             assignments = ", ".join(f"{k} = ?" for k in changes)
-            cur = conn.execute(
-                f"UPDATE tasks SET {assignments} WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
-                (*changes.values(), task_id, user_id),
+            conn.execute(
+                f"UPDATE tasks SET {assignments} WHERE id = ?",
+                (*changes.values(), task_id),
             )
-            if cur.rowcount == 0:
-                raise HTTPException(404, "Task not found")
-        row = conn.execute(
-            "SELECT * FROM tasks WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
-            (task_id, user_id),
-        ).fetchone()
-    if row is None:
-        raise HTTPException(404, "Task not found")
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
     return _row_to_task(row)
 
 
@@ -506,14 +573,23 @@ def delete_task(task_id: int, permanent: bool = False, user_id: int = Depends(cu
     owner_params = () if admin else (user_id,)
     with closing(_connect()) as conn, conn:
         if permanent:
+            conn.execute(
+                f"DELETE FROM task_shares WHERE task_id IN (SELECT id FROM tasks WHERE id = ?{owner})",
+                (task_id, *owner_params),
+            )
             cur = conn.execute(f"DELETE FROM tasks WHERE id = ?{owner}", (task_id, *owner_params))
         else:
             cur = conn.execute(
                 f"UPDATE tasks SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL{owner}",
                 (datetime.now(timezone.utc).isoformat(), task_id, *owner_params),
             )
-    if cur.rowcount == 0:
-        raise HTTPException(404, "Task not found")
+        if cur.rowcount == 0:
+            shared = conn.execute(
+                "SELECT 1 FROM task_shares WHERE task_id = ? AND user_id = ?", (task_id, user_id)
+            ).fetchone()
+            if shared is not None:
+                raise HTTPException(403, "Only the owner can delete this task")
+            raise HTTPException(404, "Task not found")
     return Response(status_code=204)
 
 
