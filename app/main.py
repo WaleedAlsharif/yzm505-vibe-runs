@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
-from typing import Optional
+from decimal import Decimal
+from typing import Annotated, Optional
 
 from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field, field_validator
@@ -9,38 +10,50 @@ from .db import get_db
 app = FastAPI(title="Mini Shop API")
 
 
-class ProductCreate(BaseModel):
-    name: str = Field(min_length=1)
-    description: Optional[str] = None
-    price: float = Field(ge=0)
-    stock: int = Field(ge=0)
+Name = str
+Price = Annotated[float, Field(strict=True, gt=0, le=100000, allow_inf_nan=False)]
+Stock = Annotated[int, Field(strict=True, ge=0)]
 
-    @field_validator("name")
+
+def _check_price_decimals(v: float) -> float:
+    if Decimal(repr(v)).as_tuple().exponent < -2:
+        raise ValueError("price must have at most 2 decimal places")
+    return v
+
+
+class _ProductFields(BaseModel):
+    @field_validator("name", check_fields=False)
     @classmethod
-    def _name_not_blank(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("name must not be blank")
+    def _strip_name(cls, v: str) -> str:
+        v = v.strip()
+        if not 1 <= len(v) <= 120:
+            raise ValueError("name must be 1 to 120 characters after trimming")
         return v
 
+    @field_validator("price", check_fields=False)
+    @classmethod
+    def _price_decimals(cls, v: float) -> float:
+        return _check_price_decimals(v)
 
-class ProductUpdate(BaseModel):
-    name: Optional[str] = Field(default=None, min_length=1)
+
+class ProductCreate(_ProductFields):
+    name: Name
     description: Optional[str] = None
-    price: Optional[float] = Field(default=None, ge=0)
-    stock: Optional[int] = Field(default=None, ge=0)
+    price: Price
+    stock: Stock
+
+
+class ProductUpdate(_ProductFields):
+    name: Optional[Name] = None
+    description: Optional[str] = None
+    price: Optional[Price] = None
+    stock: Optional[Stock] = None
 
     @field_validator("name", "price", "stock", mode="before")
     @classmethod
     def _not_null(cls, v, info):
         if v is None:
             raise ValueError(f"{info.field_name} must not be null")
-        return v
-
-    @field_validator("name")
-    @classmethod
-    def _name_not_blank(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("name must not be blank")
         return v
 
 
