@@ -1,5 +1,7 @@
+import csv
 import hashlib
 import hmac
+import io
 import os
 import secrets
 import sqlite3
@@ -556,6 +558,49 @@ def list_bookings(
     ).fetchall()
     response.headers["X-Total-Count"] = str(total)
     return [booking_out(r) for r in rows]
+
+
+def csv_safe(value: str) -> str:
+    return "'" + value if value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
+
+
+@app.get("/bookings/export.csv")
+def export_bookings(db: sqlite3.Connection = Depends(get_db), user: sqlite3.Row = Depends(current_user)):
+    rows = db.execute(
+        'SELECT b.id, r.name AS room, b.title, b.start, b."end", b.status FROM bookings b '
+        "JOIN rooms r ON r.id = b.room_id WHERE b.user_id = ? ORDER BY b.id",
+        (user["id"],),
+    ).fetchall()
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\r\n")
+    writer.writerow(["id", "room", "title", "start", "end", "status"])
+    for r in rows:
+        writer.writerow([
+            r["id"], csv_safe(r["room"]), csv_safe(r["title"]),
+            from_db(r["start"]).isoformat(), from_db(r["end"]).isoformat(), r["status"],
+        ])
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="bookings.csv"'},
+    )
+
+
+@app.get("/stats")
+def stats(db: sqlite3.Connection = Depends(get_db), user: sqlite3.Row = Depends(current_user)):
+    now = datetime.now(timezone.utc)
+    total = upcoming = cancelled = 0
+    hours = 0.0
+    for r in db.execute('SELECT start, "end", status FROM bookings WHERE user_id = ?', (user["id"],)):
+        if r["status"] == "cancelled":
+            cancelled += 1
+            continue
+        start, end = from_db(r["start"]), from_db(r["end"])
+        total += 1
+        hours += (end - start).total_seconds() / 3600
+        if start > now:
+            upcoming += 1
+    return {"total": total, "upcoming": upcoming, "cancelled": cancelled, "hours_booked": hours}
 
 
 @app.get("/bookings/{booking_id}", response_model=Booking)
