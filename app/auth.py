@@ -103,6 +103,21 @@ def current_user(authorization: Annotated[Optional[str], Header()] = None) -> in
 CurrentUser = Annotated[int, Depends(current_user)]
 
 
+def is_admin(user_id: int) -> bool:
+    admin = os.environ.get("ADMIN_USERNAME")
+    if not admin:
+        return False
+    with connect() as db:
+        row = db.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+    return row is not None and row["username"] == admin
+
+
+def require_admin(user_id: CurrentUser) -> int:
+    if not is_admin(user_id):
+        raise HTTPException(403, "Admin only")
+    return user_id
+
+
 @router.post("/register", status_code=201, response_model=UserOut)
 def register(body: Credentials):
     pw = hash_password(body.password)

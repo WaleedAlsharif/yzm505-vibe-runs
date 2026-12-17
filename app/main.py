@@ -4,7 +4,7 @@ from typing import Annotated, Optional
 from fastapi import Depends, FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field, StringConstraints, field_validator
 
-from .auth import CurrentUser, current_user, router as auth_router
+from .auth import CurrentUser, UserOut, current_user, is_admin, require_admin, router as auth_router
 from .db import connect
 
 app = FastAPI(title="Room Booking API")
@@ -103,9 +103,16 @@ def _check_room_name(db, name: str, exclude_id: Optional[int] = None):
 
 
 authed = [Depends(current_user)]
+admin_only = [Depends(require_admin)]
 
 
-@app.post("/rooms", status_code=201, response_model=RoomOut, dependencies=authed)
+@app.get("/admin/users", response_model=list[UserOut], dependencies=admin_only)
+def list_users():
+    with connect() as db:
+        return [dict(r) for r in db.execute("SELECT id, username FROM users ORDER BY id")]
+
+
+@app.post("/rooms", status_code=201, response_model=RoomOut, dependencies=admin_only)
 def create_room(body: RoomIn):
     with connect() as db:
         _check_room_name(db, body.name)
@@ -125,7 +132,7 @@ def get_room(room_id: int):
         return dict(_get_room(db, room_id))
 
 
-@app.patch("/rooms/{room_id}", response_model=RoomOut, dependencies=authed)
+@app.patch("/rooms/{room_id}", response_model=RoomOut, dependencies=admin_only)
 def patch_room(room_id: int, body: RoomPatch):
     with connect() as db:
         room = dict(_get_room(db, room_id))
@@ -135,7 +142,7 @@ def patch_room(room_id: int, body: RoomPatch):
         return room
 
 
-@app.delete("/rooms/{room_id}", status_code=204, dependencies=authed)
+@app.delete("/rooms/{room_id}", status_code=204, dependencies=admin_only)
 def delete_room(room_id: int):
     with connect() as db:
         _get_room(db, room_id)
@@ -180,9 +187,15 @@ def create_booking(body: BookingIn, user_id: CurrentUser):
 
 
 @app.get("/bookings", response_model=list[BookingOut])
-def list_bookings(user_id: CurrentUser):
+def list_bookings(user_id: CurrentUser, all: bool = False):
+    if all and not is_admin(user_id):
+        raise HTTPException(403, "Admin only")
     with connect() as db:
-        return [booking_out(r) for r in db.execute("SELECT * FROM bookings WHERE user_id = ? ORDER BY id", (user_id,))]
+        if all:
+            rows = db.execute("SELECT * FROM bookings ORDER BY id")
+        else:
+            rows = db.execute("SELECT * FROM bookings WHERE user_id = ? ORDER BY id", (user_id,))
+        return [booking_out(r) for r in rows]
 
 
 @app.get("/bookings/{booking_id}", response_model=BookingOut)
@@ -209,7 +222,12 @@ def patch_booking(booking_id: int, body: BookingPatch, user_id: CurrentUser):
 
 @app.delete("/bookings/{booking_id}", status_code=204)
 def delete_booking(booking_id: int, user_id: CurrentUser):
+    admin = is_admin(user_id)
     with connect() as db:
-        _get_booking(db, booking_id, user_id)
+        if admin:
+            if db.execute("SELECT 1 FROM bookings WHERE id = ?", (booking_id,)).fetchone() is None:
+                raise HTTPException(404, "Booking not found")
+        else:
+            _get_booking(db, booking_id, user_id)
         db.execute("DELETE FROM bookings WHERE id = ?", (booking_id,))
     return Response(status_code=204)

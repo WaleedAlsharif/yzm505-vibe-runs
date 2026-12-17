@@ -2,6 +2,7 @@ import os
 import tempfile
 
 os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(tempfile.mkdtemp(), "t.db")
+os.environ["ADMIN_USERNAME"] = "main"
 
 from fastapi.testclient import TestClient
 
@@ -51,6 +52,28 @@ def test_isolation():
     assert c.delete(f"/bookings/{bid}", headers=eve).status_code == 404
     assert c.get(f"/bookings/{bid}", headers=alice).json()["title"] == "mine"
     assert c.delete(f"/bookings/{bid}", headers=alice).status_code == 204
+    assert c.delete(f"/rooms/{rid}").status_code == 204
+
+
+def test_admin():
+    user = login("plain")
+    assert c.post("/rooms", json={"name": "Adm", "capacity": 4}).status_code == 201
+    rid = c.get("/rooms").json()[-1]["id"]
+    assert c.post("/rooms", json={"name": "Nope", "capacity": 4}, headers=user).status_code == 403
+    assert c.patch(f"/rooms/{rid}", json={"capacity": 5}, headers=user).status_code == 403
+    assert c.delete(f"/rooms/{rid}", headers=user).status_code == 403
+    assert c.get(f"/rooms/{rid}", headers=user).status_code == 200
+    assert c.get("/rooms", headers=user).status_code == 200
+    assert c.get("/admin/users", headers=user).status_code == 403
+    users = c.get("/admin/users").json()
+    assert {"main", "plain"} <= {u["username"] for u in users} and set(users[0]) == {"id", "username"}
+    b = {"room_id": rid, "title": "p", "start": "2034-01-01T10:00:00Z", "end": "2034-01-01T11:00:00Z"}
+    bid = c.post("/bookings", json=b, headers=user).json()["id"]
+    assert c.get("/bookings?all=true", headers=user).status_code == 403
+    assert bid in [x["id"] for x in c.get("/bookings?all=true").json()]
+    assert bid not in [x["id"] for x in c.get("/bookings").json()]
+    assert c.delete(f"/bookings/{bid}").status_code == 204
+    assert c.delete(f"/bookings/{bid}").status_code == 404
     assert c.delete(f"/rooms/{rid}").status_code == 204
 
 
