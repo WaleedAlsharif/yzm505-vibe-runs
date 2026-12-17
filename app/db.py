@@ -26,6 +26,12 @@ CREATE TABLE IF NOT EXISTS bookings (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_bookings_room ON bookings(room_id, start, "end");
+CREATE TABLE IF NOT EXISTS attendees (
+    booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY (booking_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_attendees_user ON attendees(user_id);
 """
 
 

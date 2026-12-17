@@ -176,3 +176,32 @@ def test_buildings():
     assert c.delete(f"/buildings/{bid}").status_code == 404
     empty = c.post("/buildings", json={"name": "Empty"}).json()["id"]
     assert c.delete(f"/buildings/{empty}").status_code == 204
+
+
+def test_attendees():
+    owner, guest, guest2, stranger = login("own"), login("guest"), login("guest2"), login("stranger")
+    rid = c.post("/rooms", json={"name": "Att", "capacity": 3}).json()["id"]
+    b = {"room_id": rid, "title": "t", "start": "2037-01-01T10:00:00Z", "end": "2037-01-01T11:00:00Z"}
+    bid = c.post("/bookings", json=b, headers=owner).json()["id"]
+    url = f"/bookings/{bid}/attendees"
+    assert c.post(url, json={"username": "guest"}, headers=guest).status_code == 404
+    assert c.post(url, json={"username": "guest"}, headers=stranger).status_code == 404
+    assert c.post(url, json={"username": "nobody"}, headers=owner).status_code == 404
+    assert c.post("/bookings/9999/attendees", json={"username": "guest"}, headers=owner).status_code == 404
+    assert c.get(f"/bookings/{bid}", headers=guest).status_code == 404
+    r = c.post(url, json={"username": "guest"}, headers=owner)
+    assert r.status_code == 201 and r.json()["attendees"] == ["guest"]
+    assert c.post(url, json={"username": "guest"}, headers=owner).status_code == 409
+    assert c.post(url, json={"username": "own"}, headers=owner).status_code == 409
+    assert c.get(f"/bookings/{bid}", headers=guest).status_code == 200
+    assert c.get(f"/bookings/{bid}", headers=stranger).status_code == 404
+    assert c.patch(f"/bookings/{bid}", json={"title": "x"}, headers=guest).status_code == 403
+    assert c.delete(f"/bookings/{bid}", headers=guest).status_code == 403
+    assert [x["id"] for x in c.get("/bookings?attending=true", headers=guest).json()] == [bid]
+    assert c.get("/bookings?attending=true", headers=owner).json() == []
+    assert c.post(url, json={"username": "guest2"}, headers=owner).status_code == 201
+    assert c.post(url, json={"username": "stranger"}, headers=owner).status_code == 409  # capacity 3
+    assert c.delete(f"/bookings/{bid}", headers=owner).status_code == 204
+    assert c.post(url, json={"username": "stranger"}, headers=owner).status_code == 409
+    assert c.get(f"/bookings/{bid}", headers=guest).json()["status"] == "cancelled"
+    assert c.delete(f"/rooms/{rid}").status_code == 204

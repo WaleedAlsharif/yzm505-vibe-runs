@@ -92,10 +92,20 @@ class BookingOut(BaseModel):
     end: datetime
     created_at: datetime
     status: str = "confirmed"
+    attendees: list[str] = []
 
 
-def booking_out(row) -> BookingOut:
+class AttendeeIn(BaseModel):
+    username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+
+
+def booking_out(db, row) -> BookingOut:
+    names = db.execute(
+        "SELECT u.username FROM attendees a JOIN users u ON u.id = a.user_id WHERE a.booking_id = ? ORDER BY u.username",
+        (row["id"],),
+    ).fetchall()
     return BookingOut(
+        attendees=[n["username"] for n in names],
         status=row["status"],
         id=row["id"], room_id=row["room_id"], title=row["title"],
         start=de(row["start"]), end=de(row["end"]), created_at=de(row["created_at"]),
@@ -245,9 +255,19 @@ def _check_upcoming_limit(db, user_id: int):
         raise HTTPException(409, f"You can have at most {MAX_UPCOMING} upcoming bookings")
 
 
-def _get_booking(db, booking_id: int, user_id: int, include_cancelled: bool = False):
-    row = db.execute("SELECT * FROM bookings WHERE id = ? AND user_id = ?", (booking_id, user_id)).fetchone()
-    if row is None or (row["status"] == "cancelled" and not include_cancelled):
+def _get_booking(db, booking_id: int, user_id: int, include_cancelled: bool = False, allow_attendee: bool = False):
+    row = db.execute("SELECT * FROM bookings WHERE id = ?", (booking_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Booking not found")
+    if row["user_id"] != user_id:
+        attending = db.execute(
+            "SELECT 1 FROM attendees WHERE booking_id = ? AND user_id = ?", (booking_id, user_id)
+        ).fetchone()
+        if not attending:
+            raise HTTPException(404, "Booking not found")
+        if not allow_attendee:
+            raise HTTPException(403, "Only the booking owner can do this")
+    if row["status"] == "cancelled" and not include_cancelled:
         raise HTTPException(404, "Booking not found")
     return row
 
@@ -264,7 +284,32 @@ def create_booking(body: BookingIn, user_id: CurrentUser):
             'INSERT INTO bookings (room_id, user_id, title, start, "end", created_at) VALUES (?, ?, ?, ?, ?, ?)',
             (body.room_id, user_id, body.title, ser(body.start), ser(body.end), ser(datetime.now(timezone.utc))),
         )
-        return booking_out(_get_booking(db, cur.lastrowid, user_id))
+        return booking_out(db, _get_booking(db, cur.lastrowid, user_id))
+
+
+@app.post("/bookings/{booking_id}/attendees", status_code=201, response_model=BookingOut)
+def add_attendee(booking_id: int, body: AttendeeIn, user_id: CurrentUser):
+    with connect() as db:
+        booking = db.execute(
+            "SELECT * FROM bookings WHERE id = ? AND user_id = ?", (booking_id, user_id)
+        ).fetchone()
+        if booking is None:
+            raise HTTPException(404, "Booking not found")
+        if booking["status"] == "cancelled":
+            raise HTTPException(409, "Booking is cancelled")
+        invitee = db.execute("SELECT id FROM users WHERE username = ?", (body.username,)).fetchone()
+        if invitee is None:
+            raise HTTPException(404, "User not found")
+        if invitee["id"] == user_id or db.execute(
+            "SELECT 1 FROM attendees WHERE booking_id = ? AND user_id = ?", (booking_id, invitee["id"])
+        ).fetchone():
+            raise HTTPException(409, "User is already part of this booking")
+        capacity = _get_room(db, booking["room_id"])["capacity"]
+        count = db.execute("SELECT COUNT(*) FROM attendees WHERE booking_id = ?", (booking_id,)).fetchone()[0]
+        if 1 + count + 1 > capacity:
+            raise HTTPException(409, "Room capacity exceeded")
+        db.execute("INSERT INTO attendees (booking_id, user_id) VALUES (?, ?)", (booking_id, invitee["id"]))
+        return booking_out(db, booking)
 
 
 @app.get("/bookings", response_model=list[BookingOut])
@@ -272,6 +317,7 @@ def list_bookings(
     user_id: CurrentUser,
     response: Response,
     all: bool = False,
+    attending: bool = False,
     include_cancelled: bool = False,
     room_id: Optional[int] = None,
     q: Optional[str] = None,
@@ -285,7 +331,10 @@ def list_bookings(
     where, params = [], []
     if not include_cancelled:
         where.append("status = 'confirmed'")
-    if not all:
+    if attending:
+        where.append("id IN (SELECT booking_id FROM attendees WHERE user_id = ?)")
+        params.append(user_id)
+    elif not all:
         where.append("user_id = ?")
         params.append(user_id)
     if room_id is not None:
@@ -307,20 +356,21 @@ def list_bookings(
         rows = db.execute(
             f"SELECT * FROM bookings{clause} ORDER BY id LIMIT ? OFFSET ?", (*params, limit, offset)
         ).fetchall()
+        result = [booking_out(db, r) for r in rows]
     response.headers["X-Total-Count"] = str(total)
-    return [booking_out(r) for r in rows]
+    return result
 
 
 @app.get("/bookings/{booking_id}", response_model=BookingOut)
 def get_booking(booking_id: int, user_id: CurrentUser):
     with connect() as db:
-        return booking_out(_get_booking(db, booking_id, user_id, include_cancelled=True))
+        return booking_out(db, _get_booking(db, booking_id, user_id, include_cancelled=True, allow_attendee=True))
 
 
 @app.patch("/bookings/{booking_id}", response_model=BookingOut)
 def patch_booking(booking_id: int, body: BookingPatch, user_id: CurrentUser):
     with connect() as db:
-        cur = booking_out(_get_booking(db, booking_id, user_id))
+        cur = booking_out(db, _get_booking(db, booking_id, user_id))
         data = body.model_dump(exclude_none=True)
         title = data.get("title", cur.title)
         start = data.get("start", cur.start)
@@ -333,7 +383,7 @@ def patch_booking(booking_id: int, body: BookingPatch, user_id: CurrentUser):
             'UPDATE bookings SET title = ?, start = ?, "end" = ? WHERE id = ?',
             (title, ser(start), ser(end), booking_id),
         )
-        return booking_out(_get_booking(db, booking_id, user_id))
+        return booking_out(db, _get_booking(db, booking_id, user_id))
 
 
 @app.delete("/bookings/{booking_id}", status_code=204)
