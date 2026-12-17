@@ -48,6 +48,15 @@ CREATE TABLE IF NOT EXISTS users (
 )
 """
 
+SHARES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS task_shares (
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    permission TEXT NOT NULL CHECK (permission IN ('view', 'edit')),
+    PRIMARY KEY (task_id, user_id)
+)
+"""
+
 TOKEN_TTL_SECONDS = 60 * 60 * 24
 _FALLBACK_SECRET = secrets.token_bytes(32)
 
@@ -73,6 +82,7 @@ def db():
         conn.execute(USERS_SCHEMA)
         conn.execute(PROJECTS_SCHEMA)
         conn.execute(SCHEMA)
+        conn.execute(SHARES_SCHEMA)
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(tasks)")]
         if "user_id" not in cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN user_id INTEGER REFERENCES users(id)")
@@ -135,6 +145,17 @@ class TaskUpdate(BaseModel):
             if f in self.model_fields_set and getattr(self, f) is None:
                 raise ValueError(f"{f} cannot be null")
         return self
+
+
+class ShareCreate(BaseModel):
+    username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    permission: Literal["view", "edit"]
+
+
+class ShareOut(BaseModel):
+    task_id: int
+    username: str
+    permission: Literal["view", "edit"]
 
 
 class Task(BaseModel):
@@ -272,6 +293,23 @@ def _get(conn, task_id: int, user_id: int, trashed: bool = False) -> sqlite3.Row
     return row
 
 
+def _get_accessible(conn, task_id: int, user_id: int) -> tuple[sqlite3.Row, str]:
+    """Return (task, permission) where permission is 'owner', 'edit' or 'view'."""
+    row = conn.execute(
+        "SELECT * FROM tasks WHERE id = ? AND deleted_at IS NULL", (task_id,)
+    ).fetchone()
+    if row is not None:
+        if row["user_id"] == user_id:
+            return row, "owner"
+        share = conn.execute(
+            "SELECT permission FROM task_shares WHERE task_id = ? AND user_id = ?",
+            (task_id, user_id),
+        ).fetchone()
+        if share is not None:
+            return row, share["permission"]
+    raise HTTPException(status_code=404, detail="Task not found")
+
+
 def _check_project(conn, project_id: Optional[int], user_id: int) -> None:
     if project_id is None:
         return
@@ -341,6 +379,10 @@ def delete_project(
         ).fetchone()[0]
         if count and not force:
             raise HTTPException(status_code=409, detail="Project still has tasks")
+        conn.execute(
+            "DELETE FROM task_shares WHERE task_id IN (SELECT id FROM tasks WHERE project_id = ?)",
+            (project_id,),
+        )
         conn.execute("DELETE FROM tasks WHERE project_id = ?", (project_id,))
         conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
     return Response(status_code=204)
@@ -393,14 +435,20 @@ def list_tasks(
     q: Optional[str] = None,
     due_before: Optional[date] = None,
     project_id: Optional[int] = None,
+    shared: bool = False,
     sort: Optional[Literal["priority"]] = None,
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     user_id: int = Depends(current_user_id),
 ):
+    if all and shared:
+        raise HTTPException(status_code=422, detail="all and shared cannot be combined")
     with db() as conn:
         clauses, params = ["deleted_at IS NULL"], []
-        if all:
+        if shared:
+            clauses.append("id IN (SELECT task_id FROM task_shares WHERE user_id = ?)")
+            params.append(user_id)
+        elif all:
             if not _is_admin(conn, user_id):
                 raise HTTPException(status_code=403, detail="Admin only")
         else:
@@ -460,7 +508,28 @@ def restore_task(task_id: int, user_id: int = Depends(current_user_id)):
 @app.get("/tasks/{task_id}", response_model=Task)
 def get_task(task_id: int, user_id: int = Depends(current_user_id)):
     with db() as conn:
-        return dict(_get(conn, task_id, user_id))
+        return dict(_get_accessible(conn, task_id, user_id)[0])
+
+
+@app.post("/tasks/{task_id}/share", response_model=ShareOut, status_code=201)
+def share_task(
+    task_id: int, body: ShareCreate, user_id: int = Depends(current_user_id)
+):
+    with db() as conn:
+        _get(conn, task_id, user_id)
+        target = conn.execute(
+            "SELECT id FROM users WHERE username = ?", (body.username,)
+        ).fetchone()
+        if target is None:
+            raise HTTPException(status_code=404, detail="User not found")
+        if target["id"] == user_id:
+            raise HTTPException(status_code=422, detail="Cannot share a task with yourself")
+        conn.execute(
+            "INSERT INTO task_shares (task_id, user_id, permission) VALUES (?, ?, ?)"
+            " ON CONFLICT(task_id, user_id) DO UPDATE SET permission = excluded.permission",
+            (task_id, target["id"], body.permission),
+        )
+        return {"task_id": task_id, "username": body.username, "permission": body.permission}
 
 
 @app.patch("/tasks/{task_id}", response_model=Task)
@@ -468,11 +537,14 @@ def update_task(
     task_id: int, body: TaskUpdate, user_id: int = Depends(current_user_id)
 ):
     with db() as conn:
-        current = _get(conn, task_id, user_id)
+        current, permission = _get_accessible(conn, task_id, user_id)
+        if permission == "view":
+            raise HTTPException(status_code=403, detail="Read-only access to this task")
+        owner_id = current["user_id"]
         if "project_id" in body.model_fields_set:
-            _check_project(conn, body.project_id, user_id)
+            _check_project(conn, body.project_id, owner_id)
         if body.status == Status.in_progress and current["status"] != Status.in_progress.value:
-            _check_in_progress_limit(conn, user_id, exclude_task_id=task_id)
+            _check_in_progress_limit(conn, owner_id, exclude_task_id=task_id)
         values = {}
         for f in body.model_fields_set:
             v = getattr(body, f)
@@ -486,7 +558,7 @@ def update_task(
             conn.execute(
                 f"UPDATE tasks SET {cols} WHERE id = ?", (*values.values(), task_id)
             )
-        return dict(_get(conn, task_id, user_id))
+        return dict(_get_accessible(conn, task_id, user_id)[0])
 
 
 @app.delete("/tasks/{task_id}", status_code=204)
@@ -498,9 +570,18 @@ def delete_task(
         where = "id = ?" if admin else "id = ? AND user_id = ?"
         args = (task_id,) if admin else (task_id, user_id)
         row = conn.execute(f"SELECT deleted_at FROM tasks WHERE {where}", args).fetchone()
+        if row is None:
+            shared = conn.execute(
+                "SELECT 1 FROM task_shares s JOIN tasks t ON t.id = s.task_id"
+                " WHERE s.task_id = ? AND s.user_id = ? AND t.deleted_at IS NULL",
+                (task_id, user_id),
+            ).fetchone()
+            if shared is not None:
+                raise HTTPException(status_code=403, detail="Only the owner can delete this task")
         if row is None or (row["deleted_at"] is not None and not permanent):
             raise HTTPException(status_code=404, detail="Task not found")
         if permanent:
+            conn.execute("DELETE FROM task_shares WHERE task_id = ?", (task_id,))
             conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         else:
             conn.execute(
