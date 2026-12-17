@@ -1,10 +1,10 @@
 import os
 import sqlite3
-from datetime import datetime, timezone
-from typing import Iterator
+from datetime import datetime, timedelta, timezone
+from typing import Annotated, Iterator
 
 from fastapi import Depends, FastAPI, HTTPException, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 app = FastAPI(title="Room Booking API")
 
@@ -88,14 +88,19 @@ def now_utc() -> datetime:
 
 # ---------- models ----------
 
+RoomName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+BookingTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+MAX_DURATION = timedelta(hours=8)
+
+
 class RoomIn(BaseModel):
-    name: str = Field(min_length=1)
-    capacity: int = Field(ge=1)
+    name: RoomName
+    capacity: int = Field(ge=1, le=500)
 
 
 class RoomPatch(BaseModel):
-    name: str | None = Field(default=None, min_length=1)
-    capacity: int | None = Field(default=None, ge=1)
+    name: RoomName | None = None
+    capacity: int | None = Field(default=None, ge=1, le=500)
 
 
 class Room(BaseModel):
@@ -106,7 +111,7 @@ class Room(BaseModel):
 
 class BookingIn(BaseModel):
     room_id: int
-    title: str = Field(min_length=1)
+    title: BookingTitle
     start: datetime
     end: datetime
 
@@ -117,7 +122,7 @@ class BookingIn(BaseModel):
 
 
 class BookingPatch(BaseModel):
-    title: str | None = Field(default=None, min_length=1)
+    title: BookingTitle | None = None
     start: datetime | None = None
     end: datetime | None = None
 
@@ -159,9 +164,20 @@ def reject_nulls(patch: BaseModel) -> dict:
     return data
 
 
+def check_unique_name(conn, name: str, exclude_id: int | None):
+    row = conn.execute(
+        "SELECT id FROM rooms WHERE name = ? AND id != ?",
+        (name, exclude_id if exclude_id is not None else -1),
+    ).fetchone()
+    if row:
+        raise HTTPException(409, "A room with that name already exists")
+
+
 def check_slot(conn, room_id: int, start: datetime, end: datetime, exclude_id: int | None):
     if end <= start:
         raise HTTPException(422, "end must be after start")
+    if end - start > MAX_DURATION:
+        raise HTTPException(422, "booking must not last more than 8 hours")
     row = conn.execute(
         'SELECT id FROM bookings WHERE room_id = ? AND start < ? AND "end" > ? AND id != ?',
         (room_id, fmt(end), fmt(start), exclude_id if exclude_id is not None else -1),
@@ -174,9 +190,16 @@ def check_slot(conn, room_id: int, start: datetime, end: datetime, exclude_id: i
 
 @app.post("/rooms", response_model=Room, status_code=201)
 def create_room(body: RoomIn, conn: sqlite3.Connection = Depends(get_db)):
-    cur = conn.execute(
-        "INSERT INTO rooms (name, capacity) VALUES (?, ?)", (body.name, body.capacity)
-    )
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        check_unique_name(conn, body.name, None)
+        cur = conn.execute(
+            "INSERT INTO rooms (name, capacity) VALUES (?, ?)", (body.name, body.capacity)
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
     return Room(id=cur.lastrowid, name=body.name, capacity=body.capacity)
 
 
@@ -196,12 +219,20 @@ def get_room(room_id: int, conn: sqlite3.Connection = Depends(get_db)):
 @app.patch("/rooms/{room_id}", response_model=Room)
 def update_room(room_id: int, body: RoomPatch, conn: sqlite3.Connection = Depends(get_db)):
     data = reject_nulls(body)
-    row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
-    if not row:
-        raise HTTPException(404, "Room not found")
-    if data:
-        sets = ", ".join(f"{k} = ?" for k in data)
-        conn.execute(f"UPDATE rooms SET {sets} WHERE id = ?", (*data.values(), room_id))
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Room not found")
+        if "name" in data:
+            check_unique_name(conn, data["name"], room_id)
+        if data:
+            sets = ", ".join(f"{k} = ?" for k in data)
+            conn.execute(f"UPDATE rooms SET {sets} WHERE id = ?", (*data.values(), room_id))
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
     return get_room(room_id, conn)
 
 
@@ -217,6 +248,8 @@ def delete_room(room_id: int, conn: sqlite3.Connection = Depends(get_db)):
 
 @app.post("/bookings", response_model=Booking, status_code=201)
 def create_booking(body: BookingIn, conn: sqlite3.Connection = Depends(get_db)):
+    if body.start < now_utc():
+        raise HTTPException(422, "start must not be in the past")
     conn.execute("BEGIN IMMEDIATE")
     try:
         if not conn.execute("SELECT 1 FROM rooms WHERE id = ?", (body.room_id,)).fetchone():
