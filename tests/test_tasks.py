@@ -118,3 +118,53 @@ def test_in_progress_limit(client):
     assert client.patch(f"/tasks/{ids[0]}", json={"status": "in_progress", "title": "same"}).status_code == 200
     assert client.patch(f"/tasks/{ids[0]}", json={"status": "done"}).status_code == 200
     assert client.patch(f"/tasks/{other}", json={"status": "in_progress"}).status_code == 200
+
+
+def test_trash_and_restore(client):
+    t = client.post("/tasks", json={"title": "a", "status": "in_progress"}).json()
+    assert client.delete(f"/tasks/{t['id']}").status_code == 204
+    assert client.get("/tasks").json() == []
+    assert client.get("/tasks").headers["X-Total-Count"] == "0"
+    assert client.get(f"/tasks/{t['id']}").status_code == 404
+    assert client.patch(f"/tasks/{t['id']}", json={"title": "x"}).status_code == 404
+    assert client.delete(f"/tasks/{t['id']}").status_code == 404
+    assert client.get("/tasks/trash").json() == [t]
+    assert client.post("/tasks/999/restore").status_code == 404
+
+    for i in range(3):
+        client.post("/tasks", json={"title": f"p{i}", "status": "in_progress"})
+    assert client.post(f"/tasks/{t['id']}/restore").status_code == 409
+
+    ids = [x["id"] for x in client.get("/tasks").json()]
+    client.delete(f"/tasks/{ids[0]}")
+    r = client.post(f"/tasks/{t['id']}/restore")
+    assert r.status_code == 200 and r.json() == t
+    assert client.post(f"/tasks/{t['id']}/restore").status_code == 404
+    assert client.get(f"/tasks/{t['id']}").json() == t
+
+
+def test_permanent_delete(client):
+    a = client.post("/tasks", json={"title": "a"}).json()["id"]
+    b = client.post("/tasks", json={"title": "b"}).json()["id"]
+    assert client.delete(f"/tasks/{a}", params={"permanent": "true"}).status_code == 204
+    assert client.get(f"/tasks/{a}").status_code == 404
+    client.delete(f"/tasks/{b}")
+    assert client.delete(f"/tasks/{b}", params={"permanent": "true"}).status_code == 204
+    assert client.get("/tasks/trash").json() == []
+    assert client.post(f"/tasks/{b}/restore").status_code == 404
+
+
+def test_trash_is_per_user_and_ignored_by_projects(client):
+    p = client.post("/projects", json={"name": "p"}).json()["id"]
+    t = client.post("/tasks", json={"title": "a", "project_id": p}).json()["id"]
+    client.delete(f"/tasks/{t}")
+    assert client.delete(f"/projects/{p}").status_code == 204
+
+    t2 = client.post("/tasks", json={"title": "b"}).json()["id"]
+    client.delete(f"/tasks/{t2}")
+    client.post("/auth/register", json={"username": "bob", "password": "pw"})
+    tok = client.post("/auth/login", json={"username": "bob", "password": "pw"}).json()["access_token"]
+    bob = {"Authorization": f"Bearer {tok}"}
+    assert client.get("/tasks/trash", headers=bob).json() == []
+    assert client.post(f"/tasks/{t2}/restore", headers=bob).status_code == 404
+    assert client.delete(f"/tasks/{t2}", params={"permanent": "true"}, headers=bob).status_code == 404
