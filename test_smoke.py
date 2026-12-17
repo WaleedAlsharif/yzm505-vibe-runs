@@ -123,3 +123,33 @@ def test_validation():
     bid = c.post("/bookings", json={**b, "start": "2032-01-01T10:00:00Z", "end": "2032-01-01T11:00:00Z"}).json()["id"]
     assert c.patch(f"/bookings/{bid}", json={"end": "2032-01-01T19:00:00Z"}).status_code == 422
     assert c.patch(f"/bookings/{bid}", json={"title": ""}).status_code == 422
+
+
+def test_buildings():
+    user = login("bldg_user")
+    assert c.post("/buildings", json={"name": "X"}, headers=user).status_code == 403
+    assert c.post("/buildings", json={"name": ""}).status_code == 422
+    assert c.post("/buildings", json={"name": "x" * 101}).status_code == 422
+    r = c.post("/buildings", json={"name": "North"})
+    assert r.status_code == 201
+    bid = r.json()["id"]
+    assert c.get(f"/buildings/{bid}", headers=user).json() == {"id": bid, "name": "North"}
+    assert bid in [b["id"] for b in c.get("/buildings", headers=user).json()]
+    assert c.get("/buildings/9999").status_code == 404
+    assert c.post("/rooms", json={"name": "BR", "capacity": 4, "building_id": 9999}).status_code == 422
+    r = c.post("/rooms", json={"name": "BR", "capacity": 4, "building_id": bid})
+    assert r.status_code == 201 and r.json()["building_id"] == bid
+    rid = r.json()["id"]
+    assert [x["id"] for x in c.get(f"/rooms?building_id={bid}").json()] == [rid]
+    assert c.patch(f"/rooms/{rid}", json={"building_id": 9999}).status_code == 422
+    b = {"room_id": rid, "title": "t", "start": "2035-01-01T10:00:00Z", "end": "2035-01-01T11:00:00Z"}
+    kid = c.post("/bookings", json=b).json()["id"]
+    assert c.delete(f"/buildings/{bid}", headers=user).status_code == 403
+    assert c.delete(f"/buildings/{bid}").status_code == 409
+    assert c.delete(f"/buildings/{bid}?force=true").status_code == 204
+    assert c.get(f"/buildings/{bid}").status_code == 404
+    assert c.get(f"/rooms/{rid}").status_code == 404
+    assert kid not in [x["id"] for x in c.get("/bookings").json()]
+    assert c.delete(f"/buildings/{bid}").status_code == 404
+    empty = c.post("/buildings", json={"name": "Empty"}).json()["id"]
+    assert c.delete(f"/buildings/{empty}").status_code == 204

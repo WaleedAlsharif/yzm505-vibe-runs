@@ -32,20 +32,32 @@ def de(s: str) -> datetime:
     return datetime.strptime(s, TS_FMT).replace(tzinfo=timezone.utc)
 
 
+class BuildingIn(BaseModel):
+    name: RoomName
+
+
+class BuildingOut(BaseModel):
+    id: int
+    name: str
+
+
 class RoomIn(BaseModel):
     name: RoomName
     capacity: Capacity
+    building_id: Optional[int] = None
 
 
 class RoomPatch(BaseModel):
     name: Optional[RoomName] = None
     capacity: Optional[Capacity] = None
+    building_id: Optional[int] = None
 
 
 class RoomOut(BaseModel):
     id: int
     name: str
     capacity: int
+    building_id: Optional[int] = None
 
 
 class BookingIn(BaseModel):
@@ -112,22 +124,70 @@ def list_users():
         return [dict(r) for r in db.execute("SELECT id, username FROM users ORDER BY id")]
 
 
+def _check_building(db, building_id: Optional[int]):
+    if building_id is not None and db.execute("SELECT 1 FROM buildings WHERE id = ?", (building_id,)).fetchone() is None:
+        raise HTTPException(422, "Building does not exist")
+
+
+@app.post("/buildings", status_code=201, response_model=BuildingOut, dependencies=admin_only)
+def create_building(body: BuildingIn):
+    with connect() as db:
+        cur = db.execute("INSERT INTO buildings (name) VALUES (?)", (body.name,))
+        return {"id": cur.lastrowid, "name": body.name}
+
+
+@app.get("/buildings", response_model=list[BuildingOut], dependencies=authed)
+def list_buildings():
+    with connect() as db:
+        return [dict(r) for r in db.execute("SELECT * FROM buildings ORDER BY id")]
+
+
+@app.get("/buildings/{building_id}", response_model=BuildingOut, dependencies=authed)
+def get_building(building_id: int):
+    with connect() as db:
+        row = db.execute("SELECT * FROM buildings WHERE id = ?", (building_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Building not found")
+        return dict(row)
+
+
+@app.delete("/buildings/{building_id}", status_code=204, dependencies=admin_only)
+def delete_building(building_id: int, force: bool = False):
+    with connect() as db:
+        if db.execute("SELECT 1 FROM buildings WHERE id = ?", (building_id,)).fetchone() is None:
+            raise HTTPException(404, "Building not found")
+        has_rooms = db.execute("SELECT 1 FROM rooms WHERE building_id = ?", (building_id,)).fetchone()
+        if has_rooms and not force:
+            raise HTTPException(409, "Building still has rooms")
+        db.execute("DELETE FROM rooms WHERE building_id = ?", (building_id,))
+        db.execute("DELETE FROM buildings WHERE id = ?", (building_id,))
+    return Response(status_code=204)
+
+
 @app.post("/rooms", status_code=201, response_model=RoomOut, dependencies=admin_only)
 def create_room(body: RoomIn):
     with connect() as db:
         _check_room_name(db, body.name)
-        cur = db.execute("INSERT INTO rooms (name, capacity) VALUES (?, ?)", (body.name, body.capacity))
+        _check_building(db, body.building_id)
+        cur = db.execute(
+            "INSERT INTO rooms (name, capacity, building_id) VALUES (?, ?, ?)",
+            (body.name, body.capacity, body.building_id),
+        )
         return {"id": cur.lastrowid, **body.model_dump()}
 
 
 @app.get("/rooms", response_model=list[RoomOut], dependencies=authed)
-def list_rooms(min_capacity: Optional[int] = None):
+def list_rooms(min_capacity: Optional[int] = None, building_id: Optional[int] = None):
+    where, params = [], []
+    if min_capacity is not None:
+        where.append("capacity >= ?")
+        params.append(min_capacity)
+    if building_id is not None:
+        where.append("building_id = ?")
+        params.append(building_id)
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
     with connect() as db:
-        if min_capacity is None:
-            rows = db.execute("SELECT * FROM rooms ORDER BY id")
-        else:
-            rows = db.execute("SELECT * FROM rooms WHERE capacity >= ? ORDER BY id", (min_capacity,))
-        return [dict(r) for r in rows]
+        return [dict(r) for r in db.execute(f"SELECT * FROM rooms{clause} ORDER BY id", params)]
 
 
 @app.get("/rooms/{room_id}", response_model=RoomOut, dependencies=authed)
@@ -142,7 +202,11 @@ def patch_room(room_id: int, body: RoomPatch):
         room = dict(_get_room(db, room_id))
         room.update(body.model_dump(exclude_none=True))
         _check_room_name(db, room["name"], exclude_id=room_id)
-        db.execute("UPDATE rooms SET name = ?, capacity = ? WHERE id = ?", (room["name"], room["capacity"], room_id))
+        _check_building(db, room["building_id"])
+        db.execute(
+            "UPDATE rooms SET name = ?, capacity = ?, building_id = ? WHERE id = ?",
+            (room["name"], room["capacity"], room["building_id"], room_id),
+        )
         return room
 
 
