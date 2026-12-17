@@ -1,10 +1,12 @@
+import sqlite3
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Annotated, Optional
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field, field_validator
 
+from .auth import _DUMMY_HASH, create_token, current_user_id, hash_password, verify_password
 from .db import get_db
 
 app = FastAPI(title="Mini Shop API")
@@ -64,6 +66,56 @@ class Product(BaseModel):
     price: float
     stock: int
     created_at: str
+    seller_id: Optional[int]
+
+
+Username = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
+Password = Annotated[str, Field(strict=True, min_length=1, max_length=128)]
+
+
+class Credentials(BaseModel):
+    username: Username
+    password: Password
+
+
+class UserOut(BaseModel):
+    id: int
+    username: str
+
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+@app.post("/auth/register", response_model=UserOut, status_code=201)
+def register(body: Credentials):
+    pw_hash = hash_password(body.password)
+    try:
+        with get_db() as conn:
+            cur = conn.execute(
+                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                (body.username, pw_hash),
+            )
+            return {"id": cur.lastrowid, "username": body.username}
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="Username already taken")
+
+
+@app.post("/auth/login", response_model=Token)
+def login(body: Credentials):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id, password_hash FROM users WHERE username = ?", (body.username,)
+        ).fetchone()
+    ok = verify_password(body.password, row["password_hash"] if row else _DUMMY_HASH)
+    if row is None or not ok:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid username or password",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return {"access_token": create_token(row["id"]), "token_type": "bearer"}
 
 
 def _get_or_404(conn, product_id: int):
@@ -73,14 +125,21 @@ def _get_or_404(conn, product_id: int):
     return row
 
 
+def _get_owned(conn, product_id: int, user_id: int):
+    row = _get_or_404(conn, product_id)
+    if row["seller_id"] != user_id:
+        raise HTTPException(status_code=403, detail="Not the seller of this product")
+    return row
+
+
 @app.post("/products", response_model=Product, status_code=201)
-def create_product(body: ProductCreate):
+def create_product(body: ProductCreate, user_id: int = Depends(current_user_id)):
     created_at = datetime.now(timezone.utc).isoformat()
     with get_db() as conn:
         cur = conn.execute(
-            "INSERT INTO products (name, description, price, stock, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (body.name, body.description, body.price, body.stock, created_at),
+            "INSERT INTO products (name, description, price, stock, created_at, seller_id) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (body.name, body.description, body.price, body.stock, created_at, user_id),
         )
         row = _get_or_404(conn, cur.lastrowid)
         return dict(row)
@@ -100,10 +159,12 @@ def get_product(product_id: int):
 
 
 @app.patch("/products/{product_id}", response_model=Product)
-def update_product(product_id: int, body: ProductUpdate):
+def update_product(
+    product_id: int, body: ProductUpdate, user_id: int = Depends(current_user_id)
+):
     changes = {k: getattr(body, k) for k in body.model_fields_set}
     with get_db() as conn:
-        _get_or_404(conn, product_id)
+        _get_owned(conn, product_id, user_id)
         if changes:
             assignments = ", ".join(f"{col} = ?" for col in changes)
             conn.execute(
@@ -114,8 +175,8 @@ def update_product(product_id: int, body: ProductUpdate):
 
 
 @app.delete("/products/{product_id}", status_code=204)
-def delete_product(product_id: int):
+def delete_product(product_id: int, user_id: int = Depends(current_user_id)):
     with get_db() as conn:
-        _get_or_404(conn, product_id)
+        _get_owned(conn, product_id, user_id)
         conn.execute("DELETE FROM products WHERE id = ?", (product_id,))
     return Response(status_code=204)

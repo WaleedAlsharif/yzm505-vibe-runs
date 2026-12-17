@@ -10,8 +10,17 @@ from app.main import app  # noqa: E402
 client = TestClient(app)
 
 
+def _auth(username):
+    client.post("/auth/register", json={"username": username, "password": "pw"})
+    tok = client.post("/auth/login", json={"username": username, "password": "pw"}).json()["access_token"]
+    return {"Authorization": f"Bearer {tok}"}
+
+
+H = _auth("seller")
+
+
 def test_crud():
-    r = client.post("/products", json={"name": "Pen", "price": 1.5, "stock": 3})
+    r = client.post("/products", json={"name": "Pen", "price": 1.5, "stock": 3}, headers=H)
     assert r.status_code == 201
     p = r.json()
     assert p["description"] is None and p["created_at"]
@@ -20,26 +29,26 @@ def test_crud():
     assert any(x["id"] == pid for x in client.get("/products").json())
     assert client.get(f"/products/{pid}").json()["name"] == "Pen"
 
-    r = client.patch(f"/products/{pid}", json={"stock": 10, "description": "blue"})
+    r = client.patch(f"/products/{pid}", json={"stock": 10, "description": "blue"}, headers=H)
     assert r.status_code == 200
     assert r.json()["stock"] == 10 and r.json()["description"] == "blue"
     assert r.json()["name"] == "Pen"
 
-    assert client.delete(f"/products/{pid}").status_code == 204
+    assert client.delete(f"/products/{pid}", headers=H).status_code == 204
     assert client.get(f"/products/{pid}").status_code == 404
-    assert client.patch(f"/products/{pid}", json={"stock": 1}).status_code == 404
-    assert client.delete(f"/products/{pid}").status_code == 404
+    assert client.patch(f"/products/{pid}", json={"stock": 1}, headers=H).status_code == 404
+    assert client.delete(f"/products/{pid}", headers=H).status_code == 404
 
 
 def test_validation():
-    assert client.post("/products", json={"name": "x", "price": -1, "stock": 1}).status_code == 422
-    assert client.post("/products", json={"price": 1, "stock": 1}).status_code == 422
-    pid = client.post("/products", json={"name": "a", "price": 1, "stock": 1}).json()["id"]
-    assert client.patch(f"/products/{pid}", json={"name": None}).status_code == 422
+    assert client.post("/products", json={"name": "x", "price": -1, "stock": 1}, headers=H).status_code == 422
+    assert client.post("/products", json={"price": 1, "stock": 1}, headers=H).status_code == 422
+    pid = client.post("/products", json={"name": "a", "price": 1, "stock": 1}, headers=H).json()["id"]
+    assert client.patch(f"/products/{pid}", json={"name": None}, headers=H).status_code == 422
 
 
 def _bad(body):
-    r = client.post("/products", json=body)
+    r = client.post("/products", json=body, headers=H)
     assert r.status_code == 422 and "detail" in r.json(), body
 
 
@@ -51,13 +60,41 @@ def test_sensible_values():
         {"stock": 1.5}, {"stock": "3"}, {"stock": True},
     ]:
         _bad({**ok, **patch})
-    r = client.post("/products", json={"name": "  Pen  ", "price": 100000, "stock": 0})
+    r = client.post("/products", json={"name": "  Pen  ", "price": 100000, "stock": 0}, headers=H)
     assert r.status_code == 201 and r.json()["name"] == "Pen"
-    r = client.post("/products", json={"name": "a" * 120, "price": 0.01, "stock": 2})
+    r = client.post("/products", json={"name": "a" * 120, "price": 0.01, "stock": 2}, headers=H)
     assert r.status_code == 201
     pid = r.json()["id"]
     for patch in [{"name": " "}, {"price": 0}, {"price": 1.234}, {"stock": -5}, {"stock": 2.5}, {"price": None}]:
-        r = client.patch(f"/products/{pid}", json=patch)
+        r = client.patch(f"/products/{pid}", json=patch, headers=H)
         assert r.status_code == 422 and "detail" in r.json(), patch
-    r = client.patch(f"/products/{pid}", json={"name": " New ", "price": 9.99})
+    r = client.patch(f"/products/{pid}", json={"name": " New ", "price": 9.99}, headers=H)
     assert r.status_code == 200 and r.json()["name"] == "New"
+
+
+def test_auth_flow():
+    r = client.post("/auth/register", json={"username": "alice", "password": "pw"})
+    assert r.status_code == 201 and set(r.json()) == {"id", "username"}
+    assert client.post("/auth/register", json={"username": "alice", "password": "x"}).status_code == 409
+    assert client.post("/auth/register", json={"username": "", "password": "x"}).status_code == 422
+    r = client.post("/auth/login", json={"username": "alice", "password": "pw"})
+    assert r.status_code == 200 and r.json()["token_type"] == "bearer" and r.json()["access_token"]
+    assert client.post("/auth/login", json={"username": "alice", "password": "bad"}).status_code == 401
+    assert client.post("/auth/login", json={"username": "nobody", "password": "pw"}).status_code == 401
+
+
+def test_ownership():
+    a, b = _auth("own_a"), _auth("own_b")
+    body = {"name": "Mug", "price": 5, "stock": 1}
+    assert client.post("/products", json=body).status_code == 401
+    assert client.post("/products", json=body, headers={"Authorization": "Bearer junk"}).status_code == 401
+    p = client.post("/products", json=body, headers=a).json()
+    pid = p["id"]
+    assert isinstance(p["seller_id"], int)
+    assert client.get(f"/products/{pid}").json()["seller_id"] == p["seller_id"]
+    assert client.patch(f"/products/{pid}", json={"stock": 2}).status_code == 401
+    assert client.delete(f"/products/{pid}").status_code == 401
+    assert client.patch(f"/products/{pid}", json={"stock": 2}, headers=b).status_code == 403
+    assert client.delete(f"/products/{pid}", headers=b).status_code == 403
+    assert client.patch(f"/products/{pid}", json={"stock": 2}, headers=a).status_code == 200
+    assert client.delete(f"/products/{pid}", headers=a).status_code == 204

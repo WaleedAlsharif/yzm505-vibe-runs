@@ -16,8 +16,14 @@ CREATE TABLE IF NOT EXISTS products (
     description TEXT,
     price REAL NOT NULL,
     stock INTEGER NOT NULL,
-    created_at TEXT NOT NULL
-)
+    created_at TEXT NOT NULL,
+    seller_id INTEGER REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL
+);
 """
 
 
@@ -50,7 +56,10 @@ def get_db():
     is_memory = conn is _memory_conn
     try:
         with _lock if is_memory else _NullLock():
-            conn.execute(SCHEMA)
+            conn.executescript(SCHEMA)
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)")}
+            if "seller_id" not in cols:
+                conn.execute("ALTER TABLE products ADD COLUMN seller_id INTEGER REFERENCES users(id)")
             yield conn
             conn.commit()
     except Exception:
