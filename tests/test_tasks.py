@@ -60,3 +60,29 @@ def test_due_date_past(client):
     assert client.post("/tasks", json={"title": "a", "due_date": date.today().isoformat()}).status_code == 201
     tid = client.post("/tasks", json={"title": "a"}).json()["id"]
     assert client.patch(f"/tasks/{tid}", json={"due_date": "2000-01-01"}).status_code == 200
+
+
+def test_search_filter_paging(client):
+    for i in range(25):
+        client.post("/tasks", json={"title": f"Task {i}", "description": "Büyük Note" if i == 3 else None,
+                                    "status": "done" if i % 5 == 0 else "todo",
+                                    "due_date": "2999-01-01" if i < 10 else "2999-06-01"})
+    r = client.get("/tasks")
+    assert len(r.json()) == 20 and r.headers["X-Total-Count"] == "25"
+    r = client.get("/tasks", params={"limit": 10, "offset": 20})
+    assert len(r.json()) == 5 and r.headers["X-Total-Count"] == "25"
+    assert client.get("/tasks", params={"offset": 100}).json() == []
+    assert client.get("/tasks", params={"limit": 100}).status_code == 200
+    for bad in ({"limit": 101}, {"limit": 0}, {"offset": -1}, {"status": "x"}, {"due_before": "nope"}):
+        assert client.get("/tasks", params=bad).status_code == 422
+    r = client.get("/tasks", params={"status": "done"})
+    assert r.headers["X-Total-Count"] == "5"
+    r = client.get("/tasks", params={"q": "TASK 1"})
+    assert r.headers["X-Total-Count"] == "11"
+    r = client.get("/tasks", params={"q": "büyük"})
+    assert [t["title"] for t in r.json()] == ["Task 3"]
+    assert client.get("/tasks", params={"q": "%"}).headers["X-Total-Count"] == "0"
+    r = client.get("/tasks", params={"due_before": "2999-06-01"})
+    assert r.headers["X-Total-Count"] == "10"
+    r = client.get("/tasks", params={"due_before": "2999-06-01", "status": "done", "q": "task"})
+    assert r.headers["X-Total-Count"] == "2"

@@ -10,7 +10,7 @@ from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Annotated, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from pydantic import BaseModel, StringConstraints, field_validator
 
 
@@ -260,18 +260,43 @@ def create_task(
 
 @app.get("/tasks", response_model=list[Task])
 def list_tasks(
+    response: Response,
     all: bool = False,
+    status: Optional[Status] = None,
+    q: Optional[str] = None,
+    due_before: Optional[date] = None,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
     user_id: int = Depends(current_user_id),
     db: sqlite3.Connection = Depends(get_db),
 ):
+    conditions, params = [], []
     if all:
         if not _is_admin(db, user_id):
             raise HTTPException(status_code=403, detail="Admin only")
-        return [dict(r) for r in db.execute("SELECT * FROM tasks ORDER BY id")]
-    return [
-        dict(r)
-        for r in db.execute("SELECT * FROM tasks WHERE user_id = ? ORDER BY id", (user_id,))
-    ]
+    else:
+        conditions.append("user_id = ?")
+        params.append(user_id)
+    if status is not None:
+        conditions.append("status = ?")
+        params.append(status.value)
+    if q:
+        needle = q.casefold()
+        db.create_function(
+            "contains_ci", 2, lambda text, n: text is not None and n in text.casefold(), deterministic=True
+        )
+        conditions.append("(contains_ci(title, ?) OR contains_ci(description, ?))")
+        params.extend([needle, needle])
+    if due_before is not None:
+        conditions.append("due_date < ?")
+        params.append(due_before.isoformat())
+    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    total = db.execute(f"SELECT COUNT(*) FROM tasks {where}", params).fetchone()[0]
+    rows = db.execute(
+        f"SELECT * FROM tasks {where} ORDER BY id LIMIT ? OFFSET ?", (*params, limit, offset)
+    )
+    response.headers["X-Total-Count"] = str(total)
+    return [dict(r) for r in rows]
 
 
 @app.get("/tasks/{task_id}", response_model=Task)
