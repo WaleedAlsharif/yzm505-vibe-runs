@@ -31,6 +31,31 @@ def test_crud(client):
     assert client.get(f"/products/{p['id']}").status_code == 404
 
 
+def test_search_filter_sort_page(client):
+    bob = auth(client, "bob")
+    mk = lambda n, p, s, d=None, h=None: client.post(
+        "/products", json={"name": n, "price": p, "stock": s, "description": d}, headers=h
+    ).json()
+    a = mk("Blue Mug", 10, 5, "Ceramic")
+    b = mk("Red Cup", 20, 0, "a BLUE thing")
+    c = mk("Plate", 5, 2, None, bob)
+    ids = lambda r: [p["id"] for p in r.json()]
+
+    r = client.get("/products")
+    assert ids(r) == [c["id"], b["id"], a["id"]] and r.headers["X-Total-Count"] == "3"
+    assert ids(client.get("/products", params={"q": "blue"})) == [b["id"], a["id"]]
+    assert ids(client.get("/products", params={"min_price": 10, "max_price": 20, "sort": "price_asc"})) == [a["id"], b["id"]]
+    assert ids(client.get("/products", params={"in_stock": "true"})) == [c["id"], a["id"]]
+    assert ids(client.get("/products", params={"seller_id": c["seller_id"]})) == [c["id"]]
+    assert ids(client.get("/products", params={"sort": "price_desc"})) == [b["id"], a["id"], c["id"]]
+    r = client.get("/products", params={"limit": 1, "offset": 1})
+    assert ids(r) == [b["id"]] and r.headers["X-Total-Count"] == "3"
+    r = client.get("/products", params={"q": "blue", "in_stock": "true"})
+    assert ids(r) == [a["id"]] and r.headers["X-Total-Count"] == "1"
+    for bad in ({"sort": "x"}, {"limit": 101}, {"limit": 0}, {"offset": -1}):
+        assert client.get("/products", params=bad).status_code == 422
+
+
 def test_404s(client):
     assert client.get("/products/99").status_code == 404
     assert client.patch("/products/99", json={"name": "x"}).status_code == 404

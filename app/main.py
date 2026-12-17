@@ -9,9 +9,9 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import (
     AfterValidator,
@@ -109,6 +109,10 @@ def db_path() -> str:
 def get_db():
     conn = sqlite3.connect(db_path())
     conn.row_factory = sqlite3.Row
+    conn.create_function(
+        "contains", 2, lambda text, needle: text is not None and needle.casefold() in text.casefold(),
+        deterministic=True,
+    )
     conn.execute(USERS_SCHEMA)
     conn.execute(SCHEMA)
     columns = [r["name"] for r in conn.execute("PRAGMA table_info(products)")]
@@ -277,8 +281,46 @@ def create_product(
 
 
 @app.get("/products", response_model=list[Product])
-def list_products(db: sqlite3.Connection = Depends(get_db)):
-    return [dict(r) for r in db.execute("SELECT * FROM products ORDER BY id")]
+def list_products(
+    response: Response,
+    q: Optional[str] = None,
+    min_price: Optional[float] = None,
+    max_price: Optional[float] = None,
+    in_stock: bool = False,
+    seller_id: Optional[int] = None,
+    sort: Literal["price_asc", "price_desc", "newest"] = "newest",
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    where, params = [], []
+    if q:
+        where.append("(contains(name, ?) OR contains(description, ?))")
+        params += [q, q]
+    if min_price is not None:
+        where.append("price >= ?")
+        params.append(min_price)
+    if max_price is not None:
+        where.append("price <= ?")
+        params.append(max_price)
+    if in_stock:
+        where.append("stock > 0")
+    if seller_id is not None:
+        where.append("seller_id = ?")
+        params.append(seller_id)
+    clause = f"WHERE {' AND '.join(where)}" if where else ""
+    order = {
+        "price_asc": "price ASC, id ASC",
+        "price_desc": "price DESC, id DESC",
+        "newest": "created_at DESC, id DESC",
+    }[sort]
+    total = db.execute(f"SELECT COUNT(*) FROM products {clause}", params).fetchone()[0]
+    rows = db.execute(
+        f"SELECT * FROM products {clause} ORDER BY {order} LIMIT ? OFFSET ?",
+        (*params, limit, offset),
+    )
+    response.headers["X-Total-Count"] = str(total)
+    return [dict(r) for r in rows]
 
 
 @app.get("/products/{product_id}", response_model=Product)
