@@ -6,7 +6,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Response
@@ -48,7 +48,14 @@ CREATE TABLE IF NOT EXISTS orders (
     user_id INTEGER NOT NULL REFERENCES users(id),
     total REAL NOT NULL,
     status TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    subtotal REAL NOT NULL DEFAULT 0,
+    discount REAL NOT NULL DEFAULT 0,
+    tax REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS discounts (
+    code TEXT PRIMARY KEY,
+    percent INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS order_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -85,6 +92,12 @@ def connect() -> sqlite3.Connection:
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)")}
     if "seller_id" not in cols:
         conn.execute("ALTER TABLE products ADD COLUMN seller_id INTEGER REFERENCES users(id)")
+        conn.commit()
+    order_cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)")}
+    if "subtotal" not in order_cols:
+        for col in ("subtotal", "discount", "tax"):
+            conn.execute(f"ALTER TABLE orders ADD COLUMN {col} REAL NOT NULL DEFAULT 0")
+        conn.execute("UPDATE orders SET subtotal = total")
         conn.commit()
     return conn
 
@@ -194,6 +207,17 @@ class OrderItemIn(BaseModel):
 
 class OrderCreate(BaseModel):
     items: Annotated[list[OrderItemIn], Field(min_length=1)]
+    discount_code: Optional[str] = None
+
+
+class DiscountCreate(BaseModel):
+    code: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50)]
+    percent: Annotated[StrictInt, Field(ge=1, le=90)]
+
+
+class DiscountOut(BaseModel):
+    code: str
+    percent: int
 
 
 class OrderItemOut(BaseModel):
@@ -205,6 +229,9 @@ class OrderItemOut(BaseModel):
 class Order(BaseModel):
     id: int
     items: list[OrderItemOut]
+    subtotal: float
+    discount: float
+    tax: float
     total: float
     status: str
     created_at: datetime
@@ -218,6 +245,9 @@ def _order_out(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
     return {
         "id": row["id"],
         "items": [dict(i) for i in items],
+        "subtotal": row["subtotal"],
+        "discount": row["discount"],
+        "tax": row["tax"],
         "total": row["total"],
         "status": row["status"],
         "created_at": row["created_at"],
@@ -252,6 +282,25 @@ def admin_list_users(user_id: int = Depends(current_user_id)):
             raise HTTPException(status_code=403, detail="Admin only")
         rows = conn.execute("SELECT id, username FROM users ORDER BY id").fetchall()
         return [dict(r) for r in rows]
+
+
+def _money(value: Decimal) -> Decimal:
+    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+@app.post("/discounts", response_model=DiscountOut, status_code=201)
+def create_discount(body: DiscountCreate, user_id: int = Depends(current_user_id)):
+    with closing(connect()) as conn:
+        if not _is_admin(conn, user_id):
+            raise HTTPException(status_code=403, detail="Admin only")
+        try:
+            conn.execute(
+                "INSERT INTO discounts (code, percent) VALUES (?, ?)", (body.code, body.percent)
+            )
+        except sqlite3.IntegrityError:
+            raise HTTPException(status_code=409, detail="Discount code already exists")
+        conn.commit()
+        return {"code": body.code, "percent": body.percent}
 
 
 @app.post("/auth/register", response_model=UserOut, status_code=201)
@@ -381,6 +430,14 @@ def create_order(body: OrderCreate, user_id: int = Depends(current_user_id)):
     with closing(connect()) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
+            percent = 0
+            if body.discount_code is not None:
+                d = conn.execute(
+                    "SELECT percent FROM discounts WHERE code = ?", (body.discount_code.strip(),)
+                ).fetchone()
+                if d is None:
+                    raise HTTPException(status_code=422, detail="Unknown discount code")
+                percent = d["percent"]
             prices = {}
             for pid in wanted:
                 row = conn.execute("SELECT price FROM products WHERE id = ?", (pid,)).fetchone()
@@ -394,14 +451,14 @@ def create_order(body: OrderCreate, user_id: int = Depends(current_user_id)):
                 )
                 if cur.rowcount != 1:
                     raise HTTPException(status_code=409, detail=f"Insufficient stock for product {pid}")
-            total = float(
-                sum((Decimal(str(prices[p])) * q for p, q in wanted.items()), Decimal(0)).quantize(
-                    Decimal("0.01")
-                )
-            )
+            subtotal = _money(sum((Decimal(str(prices[p])) * q for p, q in wanted.items()), Decimal(0)))
+            discount = _money(subtotal * percent / 100)
+            tax = _money((subtotal - discount) * Decimal("0.18"))
+            total = subtotal - discount + tax
             cur = conn.execute(
-                "INSERT INTO orders (user_id, total, status, created_at) VALUES (?, ?, 'placed', ?)",
-                (user_id, total, now),
+                "INSERT INTO orders (user_id, subtotal, discount, tax, total, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'placed', ?)",
+                (user_id, float(subtotal), float(discount), float(tax), float(total), now),
             )
             order_id = cur.lastrowid
             conn.executemany(
@@ -439,7 +496,17 @@ def get_order(order_id: int, user_id: int = Depends(current_user_id)):
 @app.delete("/products/{product_id}", status_code=204)
 def delete_product(product_id: int, user_id: int = Depends(current_user_id)):
     with closing(connect()) as conn:
-        _get(conn, product_id, user_id)
-        conn.execute("DELETE FROM products WHERE id = ?", (product_id,))
-        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _get(conn, product_id, user_id)
+            sold = conn.execute(
+                "SELECT 1 FROM order_items WHERE product_id = ? LIMIT 1", (product_id,)
+            ).fetchone()
+            if sold is not None:
+                raise HTTPException(status_code=409, detail="Product appears in an order")
+            conn.execute("DELETE FROM products WHERE id = ?", (product_id,))
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
     return Response(status_code=204)

@@ -22,7 +22,7 @@ def test_place_and_read_orders(client):
     assert r.status_code == 201
     o = r.json()
     assert o["status"] == "placed" and o["created_at"]
-    assert o["total"] == 30.27
+    assert (o["subtotal"], o["discount"], o["tax"], o["total"]) == (30.27, 0, 5.45, 35.72)
     assert o["items"] == [
         {"product_id": a["id"], "quantity": 3, "unit_price": 9.99},
         {"product_id": b["id"], "quantity": 3, "unit_price": 0.1},
@@ -85,3 +85,57 @@ def test_orders_are_private_and_need_login(client):
     assert anon.get("/orders").status_code == 401
     assert anon.get(f"/orders/{o['id']}").status_code == 401
     assert anon.post("/orders", json={"items": [{"product_id": a["id"], "quantity": 1}]}).status_code == 401
+
+
+def _admin(client, monkeypatch):
+    monkeypatch.setenv("ADMIN_USERNAME", "root")
+    other = TestClient(client.app)
+    return other, login(other, "root")
+
+
+def test_discount_admin_only(client, monkeypatch):
+    admin, h = _admin(client, monkeypatch)
+    body = {"code": "SAVE10", "percent": 10}
+    assert client.post("/discounts", json=body).status_code == 403
+    assert TestClient(client.app).post("/discounts", json=body).status_code == 401
+    assert admin.post("/discounts", json=body, headers=h).status_code == 201
+    assert admin.post("/discounts", json=body, headers=h).status_code == 409
+    for bad in (0, 91, 5.5, "10"):
+        assert admin.post("/discounts", json={"code": "X", "percent": bad}, headers=h).status_code == 422
+    assert admin.post("/discounts", json={"code": "", "percent": 5}, headers=h).status_code == 422
+
+
+def test_order_with_discount_and_tax(client, monkeypatch):
+    admin, h = _admin(client, monkeypatch)
+    admin.post("/discounts", json={"code": "SAVE15", "percent": 15}, headers=h)
+    a = _product(client, 9.99, 5)
+    r = client.post("/orders", json={
+        "items": [{"product_id": a["id"], "quantity": 3}], "discount_code": "SAVE15"})
+    assert r.status_code == 201
+    o = r.json()
+    # subtotal 29.97; discount 4.4955 -> 4.50; tax (25.47*0.18=4.5846) -> 4.58; total 30.05
+    assert (o["subtotal"], o["discount"], o["tax"], o["total"]) == (29.97, 4.50, 4.58, 30.05)
+    assert client.get(f"/orders/{o['id']}").json() == o
+
+
+def test_unknown_discount_code(client):
+    a = _product(client, 1, 3)
+    r = client.post("/orders", json={
+        "items": [{"product_id": a["id"], "quantity": 1}], "discount_code": "NOPE"})
+    assert r.status_code == 422
+    assert _stock(client, a["id"]) == 3 and client.get("/orders").json() == []
+
+
+def test_half_up_rounding(client):
+    a = _product(client, 0.25, 10)  # 0.25 * 1 -> tax 0.045 -> 0.05 (half up)
+    o = client.post("/orders", json={"items": [{"product_id": a["id"], "quantity": 1}]}).json()
+    assert (o["tax"], o["total"]) == (0.05, 0.30)
+
+
+def test_sold_product_cannot_be_deleted(client):
+    a = _product(client, 1, 3)
+    b = _product(client, 1, 3)
+    client.post("/orders", json={"items": [{"product_id": a["id"], "quantity": 1}]})
+    assert client.delete(f"/products/{a['id']}").status_code == 409
+    assert client.get(f"/products/{a['id']}").status_code == 200
+    assert client.delete(f"/products/{b['id']}").status_code == 204
