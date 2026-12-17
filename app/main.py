@@ -203,6 +203,28 @@ def current_user_id(creds: Optional[HTTPAuthorizationCredentials] = Depends(bear
     return user_id
 
 
+def _is_admin(user_id: int) -> bool:
+    admin_username = os.environ.get("ADMIN_USERNAME")
+    if not admin_username:
+        return False
+    with closing(_connect()) as conn:
+        row = conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+    return row is not None and hmac.compare_digest(row["username"].encode(), admin_username.encode())
+
+
+def require_admin(user_id: int = Depends(current_user_id)) -> int:
+    if not _is_admin(user_id):
+        raise HTTPException(403, "Admin only")
+    return user_id
+
+
+@app.get("/admin/users", response_model=list[UserOut])
+def list_users(_: int = Depends(require_admin)):
+    with closing(_connect()) as conn:
+        rows = conn.execute("SELECT id, username FROM users ORDER BY id").fetchall()
+    return [UserOut(**dict(r)) for r in rows]
+
+
 @app.post("/auth/register", response_model=UserOut, status_code=201)
 def register(body: Credentials):
     password_hash = _hash_password(body.password)
@@ -250,11 +272,16 @@ def create_task(body: TaskCreate, user_id: int = Depends(current_user_id)):
 
 
 @app.get("/tasks", response_model=list[Task])
-def list_tasks(user_id: int = Depends(current_user_id)):
+def list_tasks(all: bool = False, user_id: int = Depends(current_user_id)):
+    if all and not _is_admin(user_id):
+        raise HTTPException(403, "Admin only")
     with closing(_connect()) as conn:
-        rows = conn.execute(
-            "SELECT * FROM tasks WHERE user_id = ? ORDER BY id", (user_id,)
-        ).fetchall()
+        if all:
+            rows = conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE user_id = ? ORDER BY id", (user_id,)
+            ).fetchall()
     return [_row_to_task(r) for r in rows]
 
 
@@ -298,10 +325,14 @@ def update_task(task_id: int, body: TaskUpdate, user_id: int = Depends(current_u
 
 @app.delete("/tasks/{task_id}", status_code=204)
 def delete_task(task_id: int, user_id: int = Depends(current_user_id)):
+    admin = _is_admin(user_id)
     with closing(_connect()) as conn, conn:
-        cur = conn.execute(
-            "DELETE FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id)
-        )
+        if admin:
+            cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        else:
+            cur = conn.execute(
+                "DELETE FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id)
+            )
     if cur.rowcount == 0:
         raise HTTPException(404, "Task not found")
     return Response(status_code=204)
