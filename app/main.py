@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from enum import Enum
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     title TEXT NOT NULL,
     description TEXT,
     status TEXT NOT NULL DEFAULT 'todo',
+    priority TEXT NOT NULL DEFAULT 'medium',
     due_date TEXT,
     created_at TEXT NOT NULL,
     user_id INTEGER REFERENCES users(id),
@@ -76,6 +77,8 @@ def db():
             conn.execute("ALTER TABLE tasks ADD COLUMN user_id INTEGER REFERENCES users(id)")
         if "project_id" not in cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN project_id INTEGER REFERENCES projects(id)")
+        if "priority" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium'")
         yield conn
         conn.commit()
     finally:
@@ -88,6 +91,14 @@ class Status(str, Enum):
     done = "done"
 
 
+class Priority(str, Enum):
+    low = "low"
+    medium = "medium"
+    high = "high"
+
+
+MAX_IN_PROGRESS = 3
+
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 
 
@@ -95,6 +106,7 @@ class TaskCreate(BaseModel):
     title: Title
     description: Optional[str] = None
     status: Status = Status.todo
+    priority: Priority = Priority.medium
     due_date: Optional[date] = None
     project_id: Optional[int] = None
 
@@ -110,12 +122,13 @@ class TaskUpdate(BaseModel):
     title: Optional[Title] = None
     description: Optional[str] = None
     status: Optional[Status] = None
+    priority: Optional[Priority] = None
     due_date: Optional[date] = None
     project_id: Optional[int] = None
 
     @model_validator(mode="after")
     def _no_null_required(self):
-        for f in ("title", "status"):
+        for f in ("title", "status", "priority"):
             if f in self.model_fields_set and getattr(self, f) is None:
                 raise ValueError(f"{f} cannot be null")
         return self
@@ -126,6 +139,7 @@ class Task(BaseModel):
     title: str
     description: Optional[str]
     status: Status
+    priority: Priority
     due_date: Optional[date]
     created_at: datetime
     project_id: Optional[int] = None
@@ -263,6 +277,20 @@ def _check_project(conn, project_id: Optional[int], user_id: int) -> None:
         raise HTTPException(status_code=422, detail="project_id is not one of your projects")
 
 
+def _check_in_progress_limit(conn, user_id: int, exclude_task_id: Optional[int] = None) -> None:
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    count = conn.execute(
+        "SELECT COUNT(*) FROM tasks WHERE user_id = ? AND status = 'in_progress' AND id IS NOT ?",
+        (user_id, exclude_task_id),
+    ).fetchone()[0]
+    if count >= MAX_IN_PROGRESS:
+        raise HTTPException(
+            status_code=409,
+            detail=f"At most {MAX_IN_PROGRESS} tasks can be in progress at once",
+        )
+
+
 @app.post("/projects", response_model=Project, status_code=201)
 def create_project(body: ProjectCreate, user_id: int = Depends(current_user_id)):
     with db() as conn:
@@ -316,13 +344,16 @@ def delete_project(
 def create_task(body: TaskCreate, user_id: int = Depends(current_user_id)):
     with db() as conn:
         _check_project(conn, body.project_id, user_id)
+        if body.status == Status.in_progress:
+            _check_in_progress_limit(conn, user_id)
         cur = conn.execute(
-            "INSERT INTO tasks (title, description, status, due_date, created_at, user_id,"
-            " project_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (title, description, status, priority, due_date, created_at,"
+            " user_id, project_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 body.title,
                 body.description,
                 body.status.value,
+                body.priority.value,
                 body.due_date.isoformat() if body.due_date else None,
                 datetime.now(timezone.utc).isoformat(),
                 user_id,
@@ -356,6 +387,7 @@ def list_tasks(
     q: Optional[str] = None,
     due_before: Optional[date] = None,
     project_id: Optional[int] = None,
+    sort: Optional[Literal["priority"]] = None,
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     user_id: int = Depends(current_user_id),
@@ -385,8 +417,14 @@ def list_tasks(
             params.append(project_id)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         total = conn.execute(f"SELECT COUNT(*) FROM tasks{where}", params).fetchone()[0]
+        order = "id"
+        if sort == "priority":
+            order = (
+                "CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,"
+                " due_date IS NULL, due_date, id"
+            )
         rows = conn.execute(
-            f"SELECT * FROM tasks{where} ORDER BY id LIMIT ? OFFSET ?",
+            f"SELECT * FROM tasks{where} ORDER BY {order} LIMIT ? OFFSET ?",
             (*params, limit, offset),
         ).fetchall()
         response.headers["X-Total-Count"] = str(total)
@@ -404,9 +442,11 @@ def update_task(
     task_id: int, body: TaskUpdate, user_id: int = Depends(current_user_id)
 ):
     with db() as conn:
-        _get(conn, task_id, user_id)
+        current = _get(conn, task_id, user_id)
         if "project_id" in body.model_fields_set:
             _check_project(conn, body.project_id, user_id)
+        if body.status == Status.in_progress and current["status"] != Status.in_progress.value:
+            _check_in_progress_limit(conn, user_id, exclude_task_id=task_id)
         values = {}
         for f in body.model_fields_set:
             v = getattr(body, f)
