@@ -125,3 +125,46 @@ def test_only_seller_can_modify(client):
     q = other.post("/products", json={"name": "y", "price": 1, "stock": 1}, headers=h).json()
     assert q["seller_id"] != p["seller_id"]
     assert other.delete(f"/products/{q['id']}", headers=h).status_code == 204
+
+
+def _seed(client):
+    other = TestClient(client.app)
+    h = login(other, "carol")
+    items = [
+        (client.headers, {"name": "Red Mug", "description": "Ceramic CUP", "price": 10, "stock": 5}),
+        (client.headers, {"name": "Blue Plate", "price": 20, "stock": 0}),
+        (h, {"name": "Green mug", "price": 5.5, "stock": 2}),
+        (h, {"name": "Spoon", "description": "for a mug", "price": 1, "stock": 9}),
+    ]
+    return [client.post("/products", json=b, headers=hd).json() for hd, b in items]
+
+
+def names(r):
+    return [p["name"] for p in r.json()]
+
+
+def test_search_filter_sort_page(client):
+    ps = _seed(client)
+    r = client.get("/products")
+    assert names(r) == ["Spoon", "Green mug", "Blue Plate", "Red Mug"]
+    assert r.headers["X-Total-Count"] == "4"
+
+    assert sorted(names(client.get("/products", params={"q": "MUG"}))) == ["Green mug", "Red Mug", "Spoon"]
+    assert names(client.get("/products", params={"q": "cup"})) == ["Red Mug"]
+    assert names(client.get("/products", params={"min_price": 5.5, "max_price": 10, "sort": "price_asc"})) == ["Green mug", "Red Mug"]
+    assert names(client.get("/products", params={"in_stock": "true", "sort": "price_desc"})) == ["Red Mug", "Green mug", "Spoon"]
+    r = client.get("/products", params={"seller_id": ps[2]["seller_id"], "q": "mug"})
+    assert sorted(names(r)) == ["Green mug", "Spoon"] and r.headers["X-Total-Count"] == "2"
+
+    r = client.get("/products", params={"sort": "price_asc", "limit": 2, "offset": 1})
+    assert names(r) == ["Green mug", "Red Mug"] and r.headers["X-Total-Count"] == "4"
+    assert client.get("/products", params={"offset": 10}).json() == []
+
+
+@pytest.mark.parametrize("params", [{"sort": "x"}, {"limit": 101}, {"limit": 0}, {"offset": -1}])
+def test_list_invalid_params(client, params):
+    assert client.get("/products", params=params).status_code == 422
+
+
+def test_limit_max_ok(client):
+    assert client.get("/products", params={"limit": 100}).status_code == 200

@@ -7,9 +7,9 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from decimal import Decimal
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import (
     BaseModel,
@@ -56,12 +56,17 @@ def _db_path() -> str:
     return url[len(prefix):]
 
 
+def _contains_ci(text: Optional[str], needle: str) -> bool:
+    return text is not None and needle.casefold() in text.casefold()
+
+
 def connect() -> sqlite3.Connection:
     path = _db_path()
     if path != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
+    conn.create_function("contains_ci", 2, _contains_ci, deterministic=True)
     conn.executescript(SCHEMA)
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)")}
     if "seller_id" not in cols:
@@ -251,10 +256,46 @@ def create_product(body: ProductCreate, user_id: int = Depends(current_user_id))
 
 
 @app.get("/products", response_model=list[Product])
-def list_products():
+def list_products(
+    response: Response,
+    q: Optional[str] = None,
+    min_price: Optional[float] = None,
+    max_price: Optional[float] = None,
+    in_stock: Optional[bool] = None,
+    seller_id: Optional[int] = None,
+    sort: Literal["price_asc", "price_desc", "newest"] = "newest",
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
+    where, params = [], []
+    if q:
+        where.append("(contains_ci(name, ?) OR contains_ci(description, ?))")
+        params += [q, q]
+    if min_price is not None:
+        where.append("price >= ?")
+        params.append(min_price)
+    if max_price is not None:
+        where.append("price <= ?")
+        params.append(max_price)
+    if in_stock:
+        where.append("stock > 0")
+    if seller_id is not None:
+        where.append("seller_id = ?")
+        params.append(seller_id)
+    clause = f" WHERE {' AND '.join(where)}" if where else ""
+    order = {
+        "price_asc": "price ASC, id ASC",
+        "price_desc": "price DESC, id ASC",
+        "newest": "created_at DESC, id DESC",
+    }[sort]
     with closing(connect()) as conn:
-        rows = conn.execute("SELECT * FROM products ORDER BY id").fetchall()
-        return [dict(r) for r in rows]
+        total = conn.execute(f"SELECT COUNT(*) FROM products{clause}", params).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT * FROM products{clause} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ).fetchall()
+    response.headers["X-Total-Count"] = str(total)
+    return [dict(r) for r in rows]
 
 
 @app.get("/products/{product_id}", response_model=Product)
