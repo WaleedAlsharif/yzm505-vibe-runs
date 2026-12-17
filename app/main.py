@@ -168,13 +168,34 @@ class Product(BaseModel):
     seller_id: Optional[int]
 
 
+def _is_admin(conn: sqlite3.Connection, user_id: int) -> bool:
+    admin = os.environ.get("ADMIN_USERNAME")
+    if not admin:
+        return False
+    row = conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+    return row is not None and row["username"] == admin
+
+
 def _get(conn: sqlite3.Connection, product_id: int, owner_id: Optional[int] = None) -> sqlite3.Row:
     row = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Product not found")
-    if owner_id is not None and row["seller_id"] != owner_id:
+    if (
+        owner_id is not None
+        and row["seller_id"] != owner_id
+        and not _is_admin(conn, owner_id)
+    ):
         raise HTTPException(status_code=403, detail="Not your product")
     return row
+
+
+@app.get("/admin/users", response_model=list[UserOut])
+def admin_list_users(user_id: int = Depends(current_user_id)):
+    with closing(connect()) as conn:
+        if not _is_admin(conn, user_id):
+            raise HTTPException(status_code=403, detail="Admin only")
+        rows = conn.execute("SELECT id, username FROM users ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
 
 
 @app.post("/auth/register", response_model=UserOut, status_code=201)

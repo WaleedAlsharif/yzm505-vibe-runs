@@ -94,6 +94,26 @@ def test_auth_required_for_writes(client):
     assert anon.delete(f"/products/{p['id']}", headers=bad).status_code == 401
 
 
+def test_admin(client, monkeypatch):
+    monkeypatch.setenv("ADMIN_USERNAME", "root")
+    p = client.post("/products", json={"name": "x", "price": 1, "stock": 1}).json()
+    other = TestClient(client.app)
+    h = login(other, "root")
+    assert other.patch(f"/products/{p['id']}", json={"stock": 9}, headers=h).json()["stock"] == 9
+    users = other.get("/admin/users", headers=h)
+    assert users.status_code == 200
+    assert [u["username"] for u in users.json()] == ["alice", "root"]
+    assert set(users.json()[0]) == {"id", "username"}
+    assert other.delete(f"/products/{p['id']}", headers=h).status_code == 204
+    assert client.get("/admin/users").status_code == 403
+    assert TestClient(client.app).get("/admin/users").status_code == 401
+
+
+def test_no_admin_when_unset(client, monkeypatch):
+    monkeypatch.delenv("ADMIN_USERNAME", raising=False)
+    assert client.get("/admin/users").status_code == 403
+
+
 def test_only_seller_can_modify(client):
     p = client.post("/products", json={"name": "x", "price": 1, "stock": 1}).json()
     assert p["seller_id"] is not None
