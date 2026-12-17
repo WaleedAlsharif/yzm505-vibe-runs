@@ -1,5 +1,7 @@
 import base64
+import csv
 import hashlib
+import io
 import hmac
 import json
 import os
@@ -151,6 +153,12 @@ class Share(BaseModel):
     task_id: int
     username: str
     permission: Permission
+
+
+class Stats(BaseModel):
+    total: int
+    by_status: dict[str, int]
+    overdue: int
 
 
 class Credentials(BaseModel):
@@ -501,6 +509,58 @@ def list_trash(user_id: int = Depends(current_user_id)):
             (user_id,),
         ).fetchall()
     return [_row_to_task(r) for r in rows]
+
+
+def _csv_safe(value: Optional[str]) -> str:
+    if value is None:
+        return ""
+    if value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
+@app.get("/tasks/export.csv")
+def export_tasks_csv(user_id: int = Depends(current_user_id)):
+    with closing(_connect()) as conn:
+        rows = conn.execute(
+            "SELECT t.id, t.title, t.status, t.priority, t.due_date, p.name AS project "
+            "FROM tasks t LEFT JOIN projects p ON p.id = t.project_id "
+            "WHERE t.user_id = ? AND t.deleted_at IS NULL ORDER BY t.id",
+            (user_id,),
+        ).fetchall()
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["id", "title", "status", "priority", "due_date", "project"])
+    for r in rows:
+        writer.writerow([
+            r["id"],
+            _csv_safe(r["title"]),
+            r["status"],
+            r["priority"],
+            r["due_date"] or "",
+            _csv_safe(r["project"]),
+        ])
+    return Response(content=buf.getvalue(), media_type="text/csv")
+
+
+@app.get("/stats", response_model=Stats)
+def stats(user_id: int = Depends(current_user_id)):
+    with closing(_connect()) as conn:
+        counts = {
+            r["status"]: r["n"]
+            for r in conn.execute(
+                "SELECT status, COUNT(*) AS n FROM tasks "
+                "WHERE user_id = ? AND deleted_at IS NULL GROUP BY status",
+                (user_id,),
+            )
+        }
+        overdue = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE user_id = ? AND deleted_at IS NULL "
+            "AND status != 'done' AND due_date IS NOT NULL AND due_date < ?",
+            (user_id, date.today().isoformat()),
+        ).fetchone()[0]
+    by_status = {s.value: counts.get(s.value, 0) for s in Status}
+    return Stats(total=sum(by_status.values()), by_status=by_status, overdue=overdue)
 
 
 @app.get("/tasks/{task_id}", response_model=Task)
