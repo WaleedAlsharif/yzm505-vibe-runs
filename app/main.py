@@ -3,10 +3,10 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from enum import Enum
-from typing import Optional
+from typing import Annotated, Optional
 
 from fastapi import FastAPI, HTTPException, Response
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, StringConstraints, field_validator, model_validator
 
 app = FastAPI(title="Task Manager")
 
@@ -48,15 +48,25 @@ class Status(str, Enum):
     done = "done"
 
 
+Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+
+
 class TaskCreate(BaseModel):
-    title: str = Field(min_length=1)
+    title: Title
     description: Optional[str] = None
     status: Status = Status.todo
     due_date: Optional[date] = None
 
+    @field_validator("due_date")
+    @classmethod
+    def _due_not_past(cls, v):
+        if v is not None and v < date.today():
+            raise ValueError("due_date cannot be in the past")
+        return v
+
 
 class TaskUpdate(BaseModel):
-    title: Optional[str] = Field(default=None, min_length=1)
+    title: Optional[Title] = None
     description: Optional[str] = None
     status: Optional[Status] = None
     due_date: Optional[date] = None
