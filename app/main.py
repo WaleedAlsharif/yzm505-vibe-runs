@@ -1,12 +1,16 @@
+import hashlib
+import hmac
 import os
+import secrets
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from decimal import Decimal
 from typing import Annotated, Optional
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import (
     BaseModel,
     BeforeValidator,
@@ -26,9 +30,22 @@ CREATE TABLE IF NOT EXISTS products (
     description TEXT,
     price REAL NOT NULL,
     stock INTEGER NOT NULL,
-    created_at TEXT NOT NULL
-)
+    created_at TEXT NOT NULL,
+    seller_id INTEGER REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    expires_at TEXT NOT NULL
+);
 """
+
+TOKEN_TTL = timedelta(hours=24)
 
 
 def _db_path() -> str:
@@ -45,8 +62,49 @@ def connect() -> sqlite3.Connection:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
-    conn.execute(SCHEMA)
+    conn.executescript(SCHEMA)
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)")}
+    if "seller_id" not in cols:
+        conn.execute("ALTER TABLE products ADD COLUMN seller_id INTEGER REFERENCES users(id)")
+        conn.commit()
     return conn
+
+
+def _hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return f"{salt.hex()}${digest.hex()}"
+
+
+def _verify_password(password: str, stored: str) -> bool:
+    salt_hex, digest_hex = stored.split("$")
+    digest = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt_hex), n=2**14, r=8, p=1)
+    return hmac.compare_digest(digest, bytes.fromhex(digest_hex))
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+bearer = HTTPBearer(auto_error=False)
+
+
+def current_user_id(creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer)) -> int:
+    unauthorized = HTTPException(
+        status_code=401,
+        detail="Invalid or missing token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    if creds is None or creds.scheme.lower() != "bearer":
+        raise unauthorized
+    with closing(connect()) as conn:
+        row = conn.execute(
+            "SELECT user_id, expires_at FROM tokens WHERE token_hash = ?",
+            (_token_hash(creds.credentials),),
+        ).fetchone()
+    if row is None or datetime.fromisoformat(row["expires_at"]) <= datetime.now(timezone.utc):
+        raise unauthorized
+    return row["user_id"]
 
 
 def _check_price(v):
@@ -85,6 +143,21 @@ class ProductUpdate(BaseModel):
         return self
 
 
+class Credentials(BaseModel):
+    username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50)]
+    password: Annotated[str, StringConstraints(min_length=1, max_length=128)]
+
+
+class UserOut(BaseModel):
+    id: int
+    username: str
+
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
 class Product(BaseModel):
     id: int
     name: str
@@ -92,23 +165,65 @@ class Product(BaseModel):
     price: float
     stock: int
     created_at: datetime
+    seller_id: Optional[int]
 
 
-def _get(conn: sqlite3.Connection, product_id: int) -> sqlite3.Row:
+def _get(conn: sqlite3.Connection, product_id: int, owner_id: Optional[int] = None) -> sqlite3.Row:
     row = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Product not found")
+    if owner_id is not None and row["seller_id"] != owner_id:
+        raise HTTPException(status_code=403, detail="Not your product")
     return row
 
 
+@app.post("/auth/register", response_model=UserOut, status_code=201)
+def register(body: Credentials):
+    with closing(connect()) as conn:
+        try:
+            cur = conn.execute(
+                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                (body.username, _hash_password(body.password)),
+            )
+        except sqlite3.IntegrityError:
+            raise HTTPException(status_code=409, detail="Username already taken")
+        conn.commit()
+        return {"id": cur.lastrowid, "username": body.username}
+
+
+@app.post("/auth/login", response_model=Token)
+def login(body: Credentials):
+    with closing(connect()) as conn:
+        user = conn.execute(
+            "SELECT id, password_hash FROM users WHERE username = ?", (body.username,)
+        ).fetchone()
+        if user is None or not _verify_password(body.password, user["password_hash"]):
+            raise HTTPException(
+                status_code=401,
+                detail="Incorrect username or password",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        token = secrets.token_urlsafe(32)
+        expires = (datetime.now(timezone.utc) + TOKEN_TTL).isoformat()
+        conn.execute(
+            "INSERT INTO tokens (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+            (_token_hash(token), user["id"], expires),
+        )
+        conn.execute(
+            "DELETE FROM tokens WHERE expires_at <= ?", (datetime.now(timezone.utc).isoformat(),)
+        )
+        conn.commit()
+        return {"access_token": token, "token_type": "bearer"}
+
+
 @app.post("/products", response_model=Product, status_code=201)
-def create_product(body: ProductCreate):
+def create_product(body: ProductCreate, user_id: int = Depends(current_user_id)):
     now = datetime.now(timezone.utc).isoformat()
     with closing(connect()) as conn:
         cur = conn.execute(
-            "INSERT INTO products (name, description, price, stock, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (body.name, body.description, body.price, body.stock, now),
+            "INSERT INTO products (name, description, price, stock, created_at, seller_id) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (body.name, body.description, body.price, body.stock, now, user_id),
         )
         conn.commit()
         return dict(_get(conn, cur.lastrowid))
@@ -128,10 +243,12 @@ def get_product(product_id: int):
 
 
 @app.patch("/products/{product_id}", response_model=Product)
-def update_product(product_id: int, body: ProductUpdate):
+def update_product(
+    product_id: int, body: ProductUpdate, user_id: int = Depends(current_user_id)
+):
     changes = {f: getattr(body, f) for f in body.model_fields_set}
     with closing(connect()) as conn:
-        _get(conn, product_id)
+        _get(conn, product_id, user_id)
         if changes:
             cols = ", ".join(f"{c} = ?" for c in changes)
             conn.execute(
@@ -143,9 +260,9 @@ def update_product(product_id: int, body: ProductUpdate):
 
 
 @app.delete("/products/{product_id}", status_code=204)
-def delete_product(product_id: int):
+def delete_product(product_id: int, user_id: int = Depends(current_user_id)):
     with closing(connect()) as conn:
-        _get(conn, product_id)
+        _get(conn, product_id, user_id)
         conn.execute("DELETE FROM products WHERE id = ?", (product_id,))
         conn.commit()
     return Response(status_code=204)
