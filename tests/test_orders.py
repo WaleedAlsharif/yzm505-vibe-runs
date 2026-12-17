@@ -144,6 +144,36 @@ def test_sold_product_can_be_archived(client):
     assert client.get("/orders").json() == [order]
 
 
+def test_export_csv(client):
+    a = _product(client, 9.99, 5)
+    o = client.post("/orders", json={"items": [{"product_id": a["id"], "quantity": 3}]}).json()
+    r = client.get("/orders/export.csv")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/csv")
+    lines = r.text.strip().split("\n")
+    assert lines[0] == "id,created_at,subtotal,discount,tax,total"
+    assert lines[1].startswith(f"{o['id']},{o['created_at'].removesuffix('Z')}")
+    assert lines[1].endswith(",29.97,0.00,5.39,35.36")
+    other = TestClient(client.app)
+    h = login(other, "carol")
+    assert other.get("/orders/export.csv", headers=h).text.strip() == lines[0]
+    assert TestClient(client.app).get("/orders/export.csv").status_code == 401
+
+
+def test_stats(client):
+    a = _product(client, 9.99, 10)
+    b = _product(client, 1, 10)
+    other = TestClient(client.app)
+    h = login(other, "carol")
+    c = other.post("/products", json={"name": "c", "price": 5, "stock": 10}, headers=h).json()
+    client.post("/orders", json={"items": [
+        {"product_id": a["id"], "quantity": 3}, {"product_id": c["id"], "quantity": 2}]})
+    client.delete(f"/products/{a['id']}")
+    client.patch(f"/products/{b['id']}", json={"price": 2})
+    assert client.get("/stats").json() == {"products": 1, "units_sold": 3, "revenue": 29.97}
+    assert other.get("/stats", headers=h).json() == {"products": 1, "units_sold": 2, "revenue": 10.0}
+    assert TestClient(client.app).get("/stats").status_code == 401
+
+
 def test_archive_and_restore(client):
     a = _product(client, 1, 3, "a")
     b = _product(client, 2, 3, "b")

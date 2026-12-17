@@ -1,5 +1,7 @@
+import csv
 import hashlib
 import hmac
+import io
 import os
 import secrets
 import sqlite3
@@ -556,6 +558,47 @@ def list_orders(user_id: int = Depends(current_user_id)):
             "SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC", (user_id,)
         ).fetchall()
         return [_order_out(conn, r) for r in rows]
+
+
+@app.get("/orders/export.csv")
+def export_orders(user_id: int = Depends(current_user_id)):
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(["id", "created_at", "subtotal", "discount", "tax", "total"])
+    with closing(connect()) as conn:
+        rows = conn.execute(
+            "SELECT id, created_at, subtotal, discount, tax, total FROM orders "
+            "WHERE user_id = ? ORDER BY id",
+            (user_id,),
+        ).fetchall()
+    for r in rows:
+        writer.writerow(
+            [r["id"], r["created_at"], *(f"{r[c]:.2f}" for c in ("subtotal", "discount", "tax", "total"))]
+        )
+    return Response(content=buf.getvalue(), media_type="text/csv")
+
+
+class Stats(BaseModel):
+    products: int
+    units_sold: int
+    revenue: float
+
+
+@app.get("/stats", response_model=Stats)
+def stats(user_id: int = Depends(current_user_id)):
+    with closing(connect()) as conn:
+        products = conn.execute(
+            "SELECT COUNT(*) FROM products WHERE seller_id = ? AND archived_at IS NULL",
+            (user_id,),
+        ).fetchone()[0]
+        lines = conn.execute(
+            "SELECT oi.quantity, oi.unit_price FROM order_items oi "
+            "JOIN products p ON p.id = oi.product_id WHERE p.seller_id = ?",
+            (user_id,),
+        ).fetchall()
+    units = sum(l["quantity"] for l in lines)
+    revenue = _money(sum((Decimal(str(l["unit_price"])) * l["quantity"] for l in lines), Decimal(0)))
+    return {"products": products, "units_sold": units, "revenue": float(revenue)}
 
 
 @app.get("/orders/{order_id}", response_model=Order)
