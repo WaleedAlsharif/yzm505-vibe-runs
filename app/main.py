@@ -28,6 +28,7 @@ class TaskCreate(BaseModel):
     description: Optional[str] = None
     status: Status = Status.todo
     due_date: Optional[date] = None
+    project_id: Optional[int] = None
 
     @field_validator("due_date")
     @classmethod
@@ -42,6 +43,7 @@ class TaskUpdate(BaseModel):
     description: Optional[str] = None
     status: Optional[Status] = None
     due_date: Optional[date] = None
+    project_id: Optional[int] = None
 
     @field_validator("title", "status")
     @classmethod
@@ -58,6 +60,16 @@ class Task(BaseModel):
     status: Status
     due_date: Optional[date]
     created_at: datetime
+    project_id: Optional[int]
+
+
+class ProjectCreate(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+
+
+class Project(BaseModel):
+    id: int
+    name: str
 
 
 class Credentials(BaseModel):
@@ -108,8 +120,18 @@ def get_db():
             user_id INTEGER REFERENCES users(id)
         )"""
     )
-    if "user_id" not in {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}:
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            user_id INTEGER NOT NULL REFERENCES users(id)
+        )"""
+    )
+    task_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
+    if "user_id" not in task_cols:
         conn.execute("ALTER TABLE tasks ADD COLUMN user_id INTEGER REFERENCES users(id)")
+    if "project_id" not in task_cols:
+        conn.execute("ALTER TABLE tasks ADD COLUMN project_id INTEGER REFERENCES projects(id)")
     conn.commit()
     try:
         yield conn
@@ -236,15 +258,81 @@ def _get_row(db: sqlite3.Connection, task_id: int, user_id: int) -> sqlite3.Row:
     return row
 
 
+def _check_project(db: sqlite3.Connection, project_id: Optional[int], user_id: int) -> None:
+    if project_id is None:
+        return
+    row = db.execute(
+        "SELECT 1 FROM projects WHERE id = ? AND user_id = ?", (project_id, user_id)
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=422, detail="project_id must be one of your own projects")
+
+
+@app.post("/projects", response_model=Project, status_code=201)
+def create_project(
+    body: ProjectCreate,
+    user_id: int = Depends(current_user_id),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    cur = db.execute("INSERT INTO projects (name, user_id) VALUES (?, ?)", (body.name, user_id))
+    db.commit()
+    return {"id": cur.lastrowid, "name": body.name}
+
+
+@app.get("/projects", response_model=list[Project])
+def list_projects(
+    user_id: int = Depends(current_user_id),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    rows = db.execute("SELECT id, name FROM projects WHERE user_id = ? ORDER BY id", (user_id,))
+    return [dict(r) for r in rows]
+
+
+def _get_project(db: sqlite3.Connection, project_id: int, user_id: int) -> sqlite3.Row:
+    row = db.execute(
+        "SELECT id, name FROM projects WHERE id = ? AND user_id = ?", (project_id, user_id)
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return row
+
+
+@app.get("/projects/{project_id}", response_model=Project)
+def get_project(
+    project_id: int,
+    user_id: int = Depends(current_user_id),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    return dict(_get_project(db, project_id, user_id))
+
+
+@app.delete("/projects/{project_id}", status_code=204)
+def delete_project(
+    project_id: int,
+    force: bool = False,
+    user_id: int = Depends(current_user_id),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    _get_project(db, project_id, user_id)
+    has_tasks = db.execute("SELECT 1 FROM tasks WHERE project_id = ?", (project_id,)).fetchone()
+    if has_tasks and not force:
+        raise HTTPException(status_code=409, detail="Project still has tasks; use force=true to delete them too")
+    db.execute("DELETE FROM tasks WHERE project_id = ?", (project_id,))
+    db.execute("DELETE FROM projects WHERE id = ? AND user_id = ?", (project_id, user_id))
+    db.commit()
+    return Response(status_code=204)
+
+
 @app.post("/tasks", response_model=Task, status_code=201)
 def create_task(
     body: TaskCreate,
     user_id: int = Depends(current_user_id),
     db: sqlite3.Connection = Depends(get_db),
 ):
+    _check_project(db, body.project_id, user_id)
     cur = db.execute(
-        "INSERT INTO tasks (title, description, status, due_date, created_at, user_id) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO tasks (title, description, status, due_date, created_at, user_id, project_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
         (
             body.title,
             body.description,
@@ -252,6 +340,7 @@ def create_task(
             body.due_date.isoformat() if body.due_date else None,
             datetime.now(timezone.utc).isoformat(),
             user_id,
+            body.project_id,
         ),
     )
     db.commit()
@@ -265,6 +354,7 @@ def list_tasks(
     status: Optional[Status] = None,
     q: Optional[str] = None,
     due_before: Optional[date] = None,
+    project_id: Optional[int] = None,
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     user_id: int = Depends(current_user_id),
@@ -290,6 +380,9 @@ def list_tasks(
     if due_before is not None:
         conditions.append("due_date < ?")
         params.append(due_before.isoformat())
+    if project_id is not None:
+        conditions.append("project_id = ?")
+        params.append(project_id)
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     total = db.execute(f"SELECT COUNT(*) FROM tasks {where}", params).fetchone()[0]
     rows = db.execute(
@@ -324,6 +417,8 @@ def update_task(
         elif isinstance(value, date):
             value = value.isoformat()
         changes[field] = value
+    if "project_id" in changes:
+        _check_project(db, changes["project_id"], user_id)
     if changes:
         cols = ", ".join(f"{c} = ?" for c in changes)
         db.execute(
