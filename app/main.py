@@ -1,6 +1,8 @@
 import base64
+import csv
 import hashlib
 import hmac
+import io
 import json
 import os
 import secrets
@@ -616,6 +618,62 @@ def list_bookings(
     )
     response.headers["X-Total-Count"] = str(total)
     return [booking_out(r) for r in rows]
+
+
+def iso_z(s: str) -> str:
+    return parse(s).isoformat().replace("+00:00", "Z")
+
+
+@app.get("/bookings/export.csv")
+def export_bookings(
+    conn: sqlite3.Connection = Depends(get_db),
+    user_id: int = Depends(current_user),
+):
+    rows = conn.execute(
+        'SELECT b.id, r.name AS room, b.title, b.start, b."end", b.status '
+        "FROM bookings b JOIN rooms r ON r.id = b.room_id WHERE b.user_id = ? ORDER BY b.id",
+        (user_id,),
+    )
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["id", "room", "title", "start", "end", "status"])
+    for r in rows:
+        writer.writerow(
+            [r["id"], r["room"], r["title"], iso_z(r["start"]), iso_z(r["end"]), r["status"]]
+        )
+    return Response(
+        buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="bookings.csv"'},
+    )
+
+
+class Stats(BaseModel):
+    total: int
+    upcoming: int
+    cancelled: int
+    hours_booked: float
+
+
+@app.get("/stats", response_model=Stats)
+def stats(
+    conn: sqlite3.Connection = Depends(get_db),
+    user_id: int = Depends(current_user),
+):
+    now = fmt(now_utc())
+    total = upcoming = cancelled = 0
+    seconds = 0.0
+    for r in conn.execute(
+        'SELECT start, "end", status FROM bookings WHERE user_id = ?', (user_id,)
+    ):
+        if r["status"] == "cancelled":
+            cancelled += 1
+            continue
+        total += 1
+        if r["start"] > now:
+            upcoming += 1
+        seconds += (parse(r["end"]) - parse(r["start"])).total_seconds()
+    return Stats(total=total, upcoming=upcoming, cancelled=cancelled, hours_booked=seconds / 3600)
 
 
 @app.get("/bookings/{booking_id}", response_model=Booking)
