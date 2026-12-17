@@ -1,3 +1,5 @@
+import csv
+import io
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Optional
 
@@ -359,6 +361,55 @@ def list_bookings(
         result = [booking_out(db, r) for r in rows]
     response.headers["X-Total-Count"] = str(total)
     return result
+
+
+def _csv_safe(s: str) -> str:
+    return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
+
+
+def _iso(s: str) -> str:
+    return de(s).isoformat().replace("+00:00", "Z")
+
+
+@app.get("/bookings/export.csv")
+def export_bookings(user_id: CurrentUser):
+    with connect() as db:
+        rows = db.execute(
+            'SELECT b.id, r.name AS room, b.title, b.start, b."end", b.status '
+            "FROM bookings b JOIN rooms r ON r.id = b.room_id WHERE b.user_id = ? ORDER BY b.id",
+            (user_id,),
+        ).fetchall()
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["id", "room", "title", "start", "end", "status"])
+    for r in rows:
+        w.writerow([r["id"], _csv_safe(r["room"]), _csv_safe(r["title"]), _iso(r["start"]), _iso(r["end"]), r["status"]])
+    return Response(
+        buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="bookings.csv"'},
+    )
+
+
+@app.get("/stats")
+def stats(user_id: CurrentUser):
+    with connect() as db:
+        rows = db.execute(
+            'SELECT start, "end", status FROM bookings WHERE user_id = ?', (user_id,)
+        ).fetchall()
+    now = datetime.now(timezone.utc)
+    total = upcoming = cancelled = 0
+    hours = 0.0
+    for r in rows:
+        if r["status"] == "cancelled":
+            cancelled += 1
+            continue
+        total += 1
+        start = de(r["start"])
+        if start > now:
+            upcoming += 1
+        hours += (de(r["end"]) - start).total_seconds() / 3600
+    return {"total": total, "upcoming": upcoming, "cancelled": cancelled, "hours_booked": hours}
 
 
 @app.get("/bookings/{booking_id}", response_model=BookingOut)

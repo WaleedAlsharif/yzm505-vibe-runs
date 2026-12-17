@@ -205,3 +205,33 @@ def test_attendees():
     assert c.post(url, json={"username": "stranger"}, headers=owner).status_code == 409
     assert c.get(f"/bookings/{bid}", headers=guest).json()["status"] == "cancelled"
     assert c.delete(f"/rooms/{rid}").status_code == 204
+
+
+def test_export_and_stats():
+    import csv as _csv
+    import io as _io
+    u, other = login("exporter"), login("exporter2")
+    assert TestClient(app).get("/bookings/export.csv").status_code == 401
+    r = c.get("/bookings/export.csv", headers=u)
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/csv")
+    assert r.text.strip() == "id,room,title,start,end,status"
+    assert c.get("/stats", headers=u).json() == {"total": 0, "upcoming": 0, "cancelled": 0, "hours_booked": 0}
+    rid = c.post("/rooms", json={"name": "Exp, \"Room\"", "capacity": 4}).json()["id"]
+
+    def mk(day, h0, h1, title="t", headers=u):
+        return c.post("/bookings", headers=headers, json={
+            "room_id": rid, "title": title,
+            "start": f"2038-02-{day:02d}T{h0}:00:00Z", "end": f"2038-02-{day:02d}T{h1}:30:00Z"}).json()["id"]
+
+    a = mk(1, 10, 11, 'hello, "world"')
+    b = mk(2, 10, 11, "=SUM(A1)")
+    mk(4, 10, 11, headers=other)
+    assert c.delete(f"/bookings/{b}", headers=u).status_code == 204
+    r = c.get("/bookings/export.csv", headers=u)
+    rows = list(_csv.DictReader(_io.StringIO(r.text)))
+    assert [x["id"] for x in rows] == [str(a), str(b)]
+    assert rows[0]["room"] == 'Exp, "Room"' and rows[0]["title"] == 'hello, "world"'
+    assert rows[0]["start"] == "2038-02-01T10:00:00Z" and rows[0]["status"] == "confirmed"
+    assert rows[1]["status"] == "cancelled" and rows[1]["title"] == "'=SUM(A1)"
+    assert c.get("/stats", headers=u).json() == {"total": 1, "upcoming": 1, "cancelled": 1, "hours_booked": 1.5}
+    assert c.delete(f"/rooms/{rid}").status_code == 204
