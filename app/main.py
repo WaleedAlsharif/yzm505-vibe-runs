@@ -158,6 +158,23 @@ def current_user(
     return user_id
 
 
+def is_admin(conn: sqlite3.Connection, user_id: int) -> bool:
+    admin_username = os.environ.get("ADMIN_USERNAME")
+    if not admin_username:
+        return False
+    row = conn.execute("SELECT username FROM users WHERE id = ?", (user_id,)).fetchone()
+    return bool(row) and row["username"] == admin_username
+
+
+def require_admin(
+    user_id: int = Depends(current_user),
+    conn: sqlite3.Connection = Depends(get_db),
+) -> int:
+    if not is_admin(conn, user_id):
+        raise HTTPException(403, "Admin only")
+    return user_id
+
+
 Username = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50)]
 Password = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 
@@ -323,7 +340,15 @@ def check_slot(conn, room_id: int, start: datetime, end: datetime, exclude_id: i
 
 # ---------- rooms ----------
 
-@app.post("/rooms", response_model=Room, status_code=201, dependencies=[Depends(current_user)])
+@app.get("/admin/users", response_model=list[UserOut], dependencies=[Depends(require_admin)])
+def list_users(conn: sqlite3.Connection = Depends(get_db)):
+    return [
+        UserOut(id=r["id"], username=r["username"])
+        for r in conn.execute("SELECT id, username FROM users ORDER BY id")
+    ]
+
+
+@app.post("/rooms", response_model=Room, status_code=201, dependencies=[Depends(require_admin)])
 def create_room(body: RoomIn, conn: sqlite3.Connection = Depends(get_db)):
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -351,7 +376,7 @@ def get_room(room_id: int, conn: sqlite3.Connection = Depends(get_db)):
     return room_out(row)
 
 
-@app.patch("/rooms/{room_id}", response_model=Room, dependencies=[Depends(current_user)])
+@app.patch("/rooms/{room_id}", response_model=Room, dependencies=[Depends(require_admin)])
 def update_room(room_id: int, body: RoomPatch, conn: sqlite3.Connection = Depends(get_db)):
     data = reject_nulls(body)
     conn.execute("BEGIN IMMEDIATE")
@@ -371,7 +396,7 @@ def update_room(room_id: int, body: RoomPatch, conn: sqlite3.Connection = Depend
     return get_room(room_id, conn)
 
 
-@app.delete("/rooms/{room_id}", status_code=204, dependencies=[Depends(current_user)])
+@app.delete("/rooms/{room_id}", status_code=204, dependencies=[Depends(require_admin)])
 def delete_room(room_id: int, conn: sqlite3.Connection = Depends(get_db)):
     cur = conn.execute("DELETE FROM rooms WHERE id = ?", (room_id,))
     if cur.rowcount == 0:
@@ -415,9 +440,16 @@ def create_booking(
 
 @app.get("/bookings", response_model=list[Booking])
 def list_bookings(
-    conn: sqlite3.Connection = Depends(get_db), user_id: int = Depends(current_user)
+    all: bool = False,
+    conn: sqlite3.Connection = Depends(get_db),
+    user_id: int = Depends(current_user),
 ):
-    rows = conn.execute("SELECT * FROM bookings WHERE user_id = ? ORDER BY id", (user_id,))
+    if all:
+        if not is_admin(conn, user_id):
+            raise HTTPException(403, "Admin only")
+        rows = conn.execute("SELECT * FROM bookings ORDER BY id")
+    else:
+        rows = conn.execute("SELECT * FROM bookings WHERE user_id = ? ORDER BY id", (user_id,))
     return [booking_out(r) for r in rows]
 
 
@@ -472,9 +504,12 @@ def delete_booking(
     conn: sqlite3.Connection = Depends(get_db),
     user_id: int = Depends(current_user),
 ):
-    cur = conn.execute(
-        "DELETE FROM bookings WHERE id = ? AND user_id = ?", (booking_id, user_id)
-    )
+    if is_admin(conn, user_id):
+        cur = conn.execute("DELETE FROM bookings WHERE id = ?", (booking_id,))
+    else:
+        cur = conn.execute(
+            "DELETE FROM bookings WHERE id = ? AND user_id = ?", (booking_id, user_id)
+        )
     if cur.rowcount == 0:
         raise HTTPException(404, "Booking not found")
     return Response(status_code=204)
