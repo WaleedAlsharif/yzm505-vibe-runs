@@ -2,10 +2,19 @@ import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Optional
+from decimal import Decimal
+from typing import Annotated, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Response
-from pydantic import BaseModel, Field, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    Field,
+    StrictFloat,
+    StrictInt,
+    StringConstraints,
+    model_validator,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS products (
@@ -38,18 +47,29 @@ def get_db():
         conn.close()
 
 
+def check_decimals(v: float) -> float:
+    if Decimal(str(v)).as_tuple().exponent < -2:
+        raise ValueError("price must have at most 2 decimal places")
+    return v
+
+
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+Price = Annotated[StrictFloat, Field(gt=0, le=100000), AfterValidator(check_decimals)]
+Stock = Annotated[StrictInt, Field(ge=0)]
+
+
 class ProductCreate(BaseModel):
-    name: str = Field(min_length=1)
+    name: Name
     description: Optional[str] = None
-    price: float = Field(ge=0)
-    stock: int = Field(default=0, ge=0)
+    price: Price
+    stock: Stock = 0
 
 
 class ProductUpdate(BaseModel):
-    name: Optional[str] = Field(default=None, min_length=1)
+    name: Optional[Name] = None
     description: Optional[str] = None
-    price: Optional[float] = Field(default=None, ge=0)
-    stock: Optional[int] = Field(default=None, ge=0)
+    price: Optional[Price] = None
+    stock: Optional[Stock] = None
 
     @model_validator(mode="after")
     def no_null_required_fields(self):

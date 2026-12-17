@@ -34,3 +34,32 @@ def test_validation(client):
     assert client.post("/products", json={"name": "a", "price": -1, "stock": 1}).status_code == 422
     p = client.post("/products", json={"name": "a", "price": 1, "stock": 1}).json()
     assert client.patch(f"/products/{p['id']}", json={"name": None}).status_code == 422
+
+
+BAD = [
+    {"name": "   "},
+    {"name": "x" * 121},
+    {"price": 0},
+    {"price": 100000.01},
+    {"price": 1.999},
+    {"stock": -1},
+    {"stock": 1.5},
+    {"stock": "3"},
+    {"price": "5"},
+    {"price": True},
+]
+
+
+@pytest.mark.parametrize("bad", BAD)
+def test_invalid_values(client, bad):
+    r = client.post("/products", json={"name": "a", "price": 1, "stock": 1, **bad})
+    assert r.status_code == 422 and "detail" in r.json()
+    p = client.post("/products", json={"name": "a", "price": 1, "stock": 1}).json()
+    r = client.patch(f"/products/{p['id']}", json=bad)
+    assert r.status_code == 422 and "detail" in r.json()
+
+
+def test_valid_edges(client):
+    r = client.post("/products", json={"name": "  " + "x" * 120 + "  ", "price": 100000, "stock": 0})
+    assert r.status_code == 201 and r.json()["name"] == "x" * 120
+    assert client.post("/products", json={"name": "a", "price": 0.01}).status_code == 201
