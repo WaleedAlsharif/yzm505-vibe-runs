@@ -1,11 +1,18 @@
+import base64
+import hashlib
+import hmac
+import json
 import os
+import secrets
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Annotated, Optional
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, StringConstraints, field_validator, model_validator
 
 app = FastAPI(title="Task Manager")
@@ -17,9 +24,26 @@ CREATE TABLE IF NOT EXISTS tasks (
     description TEXT,
     status TEXT NOT NULL DEFAULT 'todo',
     due_date TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    user_id INTEGER REFERENCES users(id)
 )
 """
+
+USERS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL
+)
+"""
+
+TOKEN_TTL_SECONDS = 60 * 60 * 24
+_FALLBACK_SECRET = secrets.token_bytes(32)
+
+
+def _secret() -> bytes:
+    key = os.environ.get("SECRET_KEY")
+    return key.encode() if key else _FALLBACK_SECRET
 
 
 def _db_path() -> str:
@@ -35,7 +59,11 @@ def db():
     conn = sqlite3.connect(_db_path())
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute(USERS_SCHEMA)
         conn.execute(SCHEMA)
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(tasks)")]
+        if "user_id" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN user_id INTEGER REFERENCES users(id)")
         yield conn
         conn.commit()
     finally:
@@ -88,46 +116,154 @@ class Task(BaseModel):
     created_at: datetime
 
 
-def _get(conn, task_id: int) -> sqlite3.Row:
-    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+def _hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    h = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return f"{salt.hex()}${h.hex()}"
+
+
+def _verify_password(password: str, stored: str) -> bool:
+    salt_hex, h_hex = stored.split("$")
+    h = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt_hex), n=2**14, r=8, p=1)
+    return hmac.compare_digest(h, bytes.fromhex(h_hex))
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _unb64(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _make_token(user_id: int) -> str:
+    payload = _b64(json.dumps({"sub": user_id, "exp": int(time.time()) + TOKEN_TTL_SECONDS}).encode())
+    sig = _b64(hmac.new(_secret(), payload.encode(), hashlib.sha256).digest())
+    return f"{payload}.{sig}"
+
+
+def _read_token(token: str) -> Optional[int]:
+    try:
+        payload, sig = token.split(".")
+        expected = _b64(hmac.new(_secret(), payload.encode(), hashlib.sha256).digest())
+        if not hmac.compare_digest(sig, expected):
+            return None
+        data = json.loads(_unb64(payload))
+        if data["exp"] < time.time():
+            return None
+        return int(data["sub"])
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+bearer = HTTPBearer(auto_error=False)
+
+
+def current_user_id(
+    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer),
+) -> int:
+    unauthorized = HTTPException(
+        status_code=401,
+        detail="Invalid or missing token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    if creds is None:
+        raise unauthorized
+    user_id = _read_token(creds.credentials)
+    if user_id is None:
+        raise unauthorized
+    with db() as conn:
+        if conn.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone() is None:
+            raise unauthorized
+    return user_id
+
+
+class Credentials(BaseModel):
+    username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+    password: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+
+
+class UserOut(BaseModel):
+    id: int
+    username: str
+
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+@app.post("/auth/register", response_model=UserOut, status_code=201)
+def register(body: Credentials):
+    with db() as conn:
+        try:
+            cur = conn.execute(
+                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                (body.username, _hash_password(body.password)),
+            )
+        except sqlite3.IntegrityError:
+            raise HTTPException(status_code=409, detail="Username already taken")
+        return {"id": cur.lastrowid, "username": body.username}
+
+
+@app.post("/auth/login", response_model=TokenOut)
+def login(body: Credentials):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT id, password_hash FROM users WHERE username = ?", (body.username,)
+        ).fetchone()
+    if row is None or not _verify_password(body.password, row["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    return {"access_token": _make_token(row["id"]), "token_type": "bearer"}
+
+
+def _get(conn, task_id: int, user_id: int) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT * FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id)
+    ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Task not found")
     return row
 
 
 @app.post("/tasks", response_model=Task, status_code=201)
-def create_task(body: TaskCreate):
+def create_task(body: TaskCreate, user_id: int = Depends(current_user_id)):
     with db() as conn:
         cur = conn.execute(
-            "INSERT INTO tasks (title, description, status, due_date, created_at)"
-            " VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (title, description, status, due_date, created_at, user_id)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
             (
                 body.title,
                 body.description,
                 body.status.value,
                 body.due_date.isoformat() if body.due_date else None,
                 datetime.now(timezone.utc).isoformat(),
+                user_id,
             ),
         )
-        return dict(_get(conn, cur.lastrowid))
+        return dict(_get(conn, cur.lastrowid, user_id))
 
 
 @app.get("/tasks", response_model=list[Task])
-def list_tasks():
+def list_tasks(user_id: int = Depends(current_user_id)):
     with db() as conn:
-        return [dict(r) for r in conn.execute("SELECT * FROM tasks ORDER BY id")]
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM tasks WHERE user_id = ? ORDER BY id", (user_id,)
+        )]
 
 
 @app.get("/tasks/{task_id}", response_model=Task)
-def get_task(task_id: int):
+def get_task(task_id: int, user_id: int = Depends(current_user_id)):
     with db() as conn:
-        return dict(_get(conn, task_id))
+        return dict(_get(conn, task_id, user_id))
 
 
 @app.patch("/tasks/{task_id}", response_model=Task)
-def update_task(task_id: int, body: TaskUpdate):
+def update_task(
+    task_id: int, body: TaskUpdate, user_id: int = Depends(current_user_id)
+):
     with db() as conn:
-        _get(conn, task_id)
+        _get(conn, task_id, user_id)
         values = {}
         for f in body.model_fields_set:
             v = getattr(body, f)
@@ -141,12 +277,12 @@ def update_task(task_id: int, body: TaskUpdate):
             conn.execute(
                 f"UPDATE tasks SET {cols} WHERE id = ?", (*values.values(), task_id)
             )
-        return dict(_get(conn, task_id))
+        return dict(_get(conn, task_id, user_id))
 
 
 @app.delete("/tasks/{task_id}", status_code=204)
-def delete_task(task_id: int):
+def delete_task(task_id: int, user_id: int = Depends(current_user_id)):
     with db() as conn:
-        _get(conn, task_id)
+        _get(conn, task_id, user_id)
         conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
     return Response(status_code=204)
