@@ -1,5 +1,7 @@
 import base64
+import csv
 import hashlib
+import io
 import hmac
 import json
 import os
@@ -83,6 +85,12 @@ class Task(BaseModel):
     due_date: Optional[date]
     created_at: datetime
     project_id: Optional[int]
+
+
+class Stats(BaseModel):
+    total: int
+    by_status: dict[Status, int]
+    overdue: int
 
 
 class ProjectCreate(BaseModel):
@@ -468,6 +476,51 @@ def list_tasks(
     )
     response.headers["X-Total-Count"] = str(total)
     return [dict(r) for r in rows]
+
+
+def _csv_safe(value) -> str:
+    text = "" if value is None else str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
+@app.get("/tasks/export.csv")
+def export_tasks_csv(
+    user_id: int = Depends(current_user_id),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    rows = db.execute(
+        "SELECT t.id, t.title, t.status, t.priority, t.due_date, p.name AS project "
+        "FROM tasks t LEFT JOIN projects p ON p.id = t.project_id "
+        "WHERE t.user_id = ? AND t.deleted_at IS NULL ORDER BY t.id",
+        (user_id,),
+    )
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\r\n")
+    writer.writerow(["id", "title", "status", "priority", "due_date", "project"])
+    for r in rows:
+        writer.writerow(
+            [r["id"], _csv_safe(r["title"]), r["status"], r["priority"], r["due_date"] or "", _csv_safe(r["project"])]
+        )
+    return Response(content=buf.getvalue(), media_type="text/csv")
+
+
+@app.get("/stats", response_model=Stats)
+def stats(
+    user_id: int = Depends(current_user_id),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    by_status = {s.value: 0 for s in Status}
+    for r in db.execute(
+        "SELECT status, COUNT(*) AS n FROM tasks WHERE user_id = ? AND deleted_at IS NULL GROUP BY status",
+        (user_id,),
+    ):
+        by_status[r["status"]] = r["n"]
+    overdue = db.execute(
+        "SELECT COUNT(*) FROM tasks WHERE user_id = ? AND deleted_at IS NULL "
+        "AND status != 'done' AND due_date IS NOT NULL AND due_date < ?",
+        (user_id, date.today().isoformat()),
+    ).fetchone()[0]
+    return {"total": sum(by_status.values()), "by_status": by_status, "overdue": overdue}
 
 
 @app.get("/tasks/trash", response_model=list[Task])
