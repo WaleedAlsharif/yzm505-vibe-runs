@@ -91,10 +91,12 @@ class BookingOut(BaseModel):
     start: datetime
     end: datetime
     created_at: datetime
+    status: str = "confirmed"
 
 
 def booking_out(row) -> BookingOut:
     return BookingOut(
+        status=row["status"],
         id=row["id"], room_id=row["room_id"], title=row["title"],
         start=de(row["start"]), end=de(row["end"]), created_at=de(row["created_at"]),
     )
@@ -227,7 +229,7 @@ def _check_slot(db, room_id: int, start: datetime, end: datetime, exclude_id: Op
     if end - start > MAX_DURATION:
         raise HTTPException(422, "booking cannot last more than 8 hours")
     clash = db.execute(
-        'SELECT id FROM bookings WHERE room_id = ? AND start < ? AND "end" > ? AND id != ?',
+        'SELECT id FROM bookings WHERE status = \'confirmed\' AND room_id = ? AND start < ? AND "end" > ? AND id != ?',
         (room_id, ser(end), ser(start), exclude_id or -1),
     ).fetchone()
     if clash:
@@ -236,16 +238,16 @@ def _check_slot(db, room_id: int, start: datetime, end: datetime, exclude_id: Op
 
 def _check_upcoming_limit(db, user_id: int):
     n = db.execute(
-        "SELECT COUNT(*) FROM bookings WHERE user_id = ? AND start > ?",
+        "SELECT COUNT(*) FROM bookings WHERE status = 'confirmed' AND user_id = ? AND start > ?",
         (user_id, ser(datetime.now(timezone.utc))),
     ).fetchone()[0]
     if n >= MAX_UPCOMING:
         raise HTTPException(409, f"You can have at most {MAX_UPCOMING} upcoming bookings")
 
 
-def _get_booking(db, booking_id: int, user_id: int):
+def _get_booking(db, booking_id: int, user_id: int, include_cancelled: bool = False):
     row = db.execute("SELECT * FROM bookings WHERE id = ? AND user_id = ?", (booking_id, user_id)).fetchone()
-    if row is None:
+    if row is None or (row["status"] == "cancelled" and not include_cancelled):
         raise HTTPException(404, "Booking not found")
     return row
 
@@ -270,6 +272,7 @@ def list_bookings(
     user_id: CurrentUser,
     response: Response,
     all: bool = False,
+    include_cancelled: bool = False,
     room_id: Optional[int] = None,
     q: Optional[str] = None,
     from_: Optional[datetime] = Query(None, alias="from"),
@@ -280,6 +283,8 @@ def list_bookings(
     if all and not is_admin(user_id):
         raise HTTPException(403, "Admin only")
     where, params = [], []
+    if not include_cancelled:
+        where.append("status = 'confirmed'")
     if not all:
         where.append("user_id = ?")
         params.append(user_id)
@@ -309,7 +314,7 @@ def list_bookings(
 @app.get("/bookings/{booking_id}", response_model=BookingOut)
 def get_booking(booking_id: int, user_id: CurrentUser):
     with connect() as db:
-        return booking_out(_get_booking(db, booking_id, user_id))
+        return booking_out(_get_booking(db, booking_id, user_id, include_cancelled=True))
 
 
 @app.patch("/bookings/{booking_id}", response_model=BookingOut)
@@ -336,9 +341,12 @@ def delete_booking(booking_id: int, user_id: CurrentUser):
     admin = is_admin(user_id)
     with connect() as db:
         if admin:
-            if db.execute("SELECT 1 FROM bookings WHERE id = ?", (booking_id,)).fetchone() is None:
+            row = db.execute("SELECT * FROM bookings WHERE id = ?", (booking_id,)).fetchone()
+            if row is None or row["status"] == "cancelled":
                 raise HTTPException(404, "Booking not found")
         else:
-            _get_booking(db, booking_id, user_id)
-        db.execute("DELETE FROM bookings WHERE id = ?", (booking_id,))
+            row = _get_booking(db, booking_id, user_id)
+        if de(row["start"]) <= datetime.now(timezone.utc):
+            raise HTTPException(409, "A booking that has already started cannot be cancelled")
+        db.execute("UPDATE bookings SET status = 'cancelled' WHERE id = ?", (booking_id,))
     return Response(status_code=204)

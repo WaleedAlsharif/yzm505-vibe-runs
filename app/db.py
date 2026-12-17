@@ -49,6 +49,8 @@ def connect():
         conn.execute("CREATE INDEX IF NOT EXISTS idx_bookings_user ON bookings(user_id)")
         if not any(c["name"] == "building_id" for c in conn.execute("PRAGMA table_info(rooms)")):
             conn.execute("ALTER TABLE rooms ADD COLUMN building_id INTEGER REFERENCES buildings(id)")
+        if not any(c["name"] == "status" for c in conn.execute("PRAGMA table_info(bookings)")):
+            conn.execute("ALTER TABLE bookings ADD COLUMN status TEXT NOT NULL DEFAULT 'confirmed'")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_rooms_building ON rooms(building_id)")
         conn.execute("BEGIN IMMEDIATE")
         try:

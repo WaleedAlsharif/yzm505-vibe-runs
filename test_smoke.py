@@ -94,7 +94,12 @@ def test_flow():
     assert c.patch(f"/bookings/{bid}", json={"title": "y"}).json()["title"] == "y"
     assert c.patch(f"/bookings/{bid}", json={"end": "2030-01-01T11:30:00Z"}).status_code == 409
     assert c.delete(f"/bookings/{bid}").status_code == 204
-    assert c.get(f"/bookings/{bid}").status_code == 404
+    assert c.get(f"/bookings/{bid}").json()["status"] == "cancelled"
+    assert bid not in [x["id"] for x in c.get("/bookings").json()]
+    assert bid in [x["id"] for x in c.get("/bookings", params={"include_cancelled": True}).json()]
+    assert c.delete(f"/bookings/{bid}").status_code == 404
+    assert c.patch(f"/bookings/{bid}", json={"title": "z"}).status_code == 404
+    assert c.post("/bookings", json=b).status_code == 201
     assert c.delete(f"/rooms/{rid}").status_code == 204
     assert c.get("/bookings").json() == []
 
