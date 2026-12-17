@@ -6,7 +6,7 @@ import os
 import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Iterator
+from typing import Annotated, Iterator, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS bookings (
     start TEXT NOT NULL,
     "end" TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'confirmed'
 );
 CREATE INDEX IF NOT EXISTS idx_bookings_room ON bookings(room_id, start, "end");
 """
@@ -49,6 +50,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
     if "user_id" not in cols:
         # Databases from before accounts existed: old bookings have no owner and stay hidden.
         conn.execute("ALTER TABLE bookings ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE")
+    if "status" not in cols:
+        conn.execute("ALTER TABLE bookings ADD COLUMN status TEXT NOT NULL DEFAULT 'confirmed'")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_bookings_user ON bookings(user_id)")
     room_cols = [r[1] for r in conn.execute("PRAGMA table_info(rooms)")]
     if "building_id" not in room_cols:
@@ -313,10 +316,12 @@ class Booking(BaseModel):
     start: datetime
     end: datetime
     created_at: datetime
+    status: Literal["confirmed", "cancelled"] = "confirmed"
 
 
 def booking_out(row: sqlite3.Row) -> Booking:
     return Booking(
+        status=row["status"],
         id=row["id"],
         room_id=row["room_id"],
         title=row["title"],
@@ -362,7 +367,7 @@ def check_slot(conn, room_id: int, start: datetime, end: datetime, exclude_id: i
     if end - start > MAX_DURATION:
         raise HTTPException(422, "booking must not last more than 8 hours")
     row = conn.execute(
-        'SELECT id FROM bookings WHERE room_id = ? AND start < ? AND "end" > ? AND id != ?',
+        'SELECT id FROM bookings WHERE status = \'confirmed\' AND room_id = ? AND start < ? AND "end" > ? AND id != ?',
         (room_id, fmt(end), fmt(start), exclude_id if exclude_id is not None else -1),
     ).fetchone()
     if row:
@@ -373,7 +378,7 @@ def check_user_limit(conn, user_id: int, start: datetime, exclude_id: int | None
     if start <= now_utc():
         return
     count = conn.execute(
-        "SELECT COUNT(*) FROM bookings WHERE user_id = ? AND start > ? AND id != ?",
+        "SELECT COUNT(*) FROM bookings WHERE status = 'confirmed' AND user_id = ? AND start > ? AND id != ?",
         (user_id, fmt(now_utc()), exclude_id if exclude_id is not None else -1),
     ).fetchone()[0]
     if count >= MAX_UPCOMING:
@@ -550,6 +555,7 @@ def create_booking(
 def list_bookings(
     response: Response,
     all: bool = False,
+    include_cancelled: bool = False,
     room_id: int | None = None,
     q: str | None = None,
     from_: Annotated[datetime | None, Query(alias="from")] = None,
@@ -566,6 +572,8 @@ def list_bookings(
     else:
         where.append("user_id = ?")
         params.append(user_id)
+    if not include_cancelled:
+        where.append("status = 'confirmed'")
     if room_id is not None:
         where.append("room_id = ?")
         params.append(room_id)
@@ -613,7 +621,8 @@ def update_booking(
     conn.execute("BEGIN IMMEDIATE")
     try:
         row = conn.execute(
-            "SELECT * FROM bookings WHERE id = ? AND user_id = ?", (booking_id, user_id)
+            "SELECT * FROM bookings WHERE id = ? AND user_id = ? AND status = 'confirmed'",
+            (booking_id, user_id),
         ).fetchone()
         if not row:
             raise HTTPException(404, "Booking not found")
@@ -640,12 +649,24 @@ def delete_booking(
     conn: sqlite3.Connection = Depends(get_db),
     user_id: int = Depends(current_user),
 ):
-    if is_admin(conn, user_id):
-        cur = conn.execute("DELETE FROM bookings WHERE id = ?", (booking_id,))
-    else:
-        cur = conn.execute(
-            "DELETE FROM bookings WHERE id = ? AND user_id = ?", (booking_id, user_id)
-        )
-    if cur.rowcount == 0:
-        raise HTTPException(404, "Booking not found")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if is_admin(conn, user_id):
+            row = conn.execute(
+                "SELECT start FROM bookings WHERE id = ? AND status = 'confirmed'", (booking_id,)
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT start FROM bookings WHERE id = ? AND user_id = ? AND status = 'confirmed'",
+                (booking_id, user_id),
+            ).fetchone()
+        if not row:
+            raise HTTPException(404, "Booking not found")
+        if parse(row["start"]) <= now_utc():
+            raise HTTPException(409, "A booking that has already started cannot be cancelled")
+        conn.execute("UPDATE bookings SET status = 'cancelled' WHERE id = ?", (booking_id,))
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
     return Response(status_code=204)
