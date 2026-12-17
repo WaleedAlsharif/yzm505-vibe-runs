@@ -41,6 +41,12 @@ CREATE TABLE IF NOT EXISTS bookings (
     status TEXT NOT NULL DEFAULT 'confirmed'
 );
 CREATE INDEX IF NOT EXISTS idx_bookings_room ON bookings(room_id, start, "end");
+CREATE TABLE IF NOT EXISTS attendees (
+    booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY (booking_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_attendees_user ON attendees(user_id);
 """
 
 
@@ -298,6 +304,10 @@ class BookingIn(BaseModel):
         return to_utc(v)
 
 
+class AttendeeIn(BaseModel):
+    username: Username
+
+
 class BookingPatch(BaseModel):
     title: BookingTitle | None = None
     start: datetime | None = None
@@ -372,6 +382,14 @@ def check_slot(conn, room_id: int, start: datetime, end: datetime, exclude_id: i
     ).fetchone()
     if row:
         raise HTTPException(409, "Room is already booked for that time slot")
+
+
+def is_attendee(conn, booking_id: int, user_id: int) -> bool:
+    return bool(
+        conn.execute(
+            "SELECT 1 FROM attendees WHERE booking_id = ? AND user_id = ?", (booking_id, user_id)
+        ).fetchone()
+    )
 
 
 def check_user_limit(conn, user_id: int, start: datetime, exclude_id: int | None):
@@ -555,6 +573,7 @@ def create_booking(
 def list_bookings(
     response: Response,
     all: bool = False,
+    attending: bool = False,
     include_cancelled: bool = False,
     room_id: int | None = None,
     q: str | None = None,
@@ -569,8 +588,11 @@ def list_bookings(
     if all:
         if not is_admin(conn, user_id):
             raise HTTPException(403, "Admin only")
-    else:
+    elif not attending:
         where.append("user_id = ?")
+        params.append(user_id)
+    if attending:
+        where.append("id IN (SELECT booking_id FROM attendees WHERE user_id = ?)")
         params.append(user_id)
     if not include_cancelled:
         where.append("status = 'confirmed'")
@@ -603,11 +625,55 @@ def get_booking(
     user_id: int = Depends(current_user),
 ):
     row = conn.execute(
-        "SELECT * FROM bookings WHERE id = ? AND user_id = ?", (booking_id, user_id)
+        "SELECT * FROM bookings WHERE id = ? AND (user_id = ? OR id IN "
+        "(SELECT booking_id FROM attendees WHERE user_id = ?))",
+        (booking_id, user_id, user_id),
     ).fetchone()
     if not row:
         raise HTTPException(404, "Booking not found")
     return booking_out(row)
+
+
+@app.post("/bookings/{booking_id}/attendees", response_model=UserOut, status_code=201)
+def add_attendee(
+    booking_id: int,
+    body: AttendeeIn,
+    conn: sqlite3.Connection = Depends(get_db),
+    user_id: int = Depends(current_user),
+):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        booking = conn.execute(
+            "SELECT status, room_id FROM bookings WHERE id = ? AND user_id = ?",
+            (booking_id, user_id),
+        ).fetchone()
+        if not booking:
+            raise HTTPException(404, "Booking not found")
+        if booking["status"] == "cancelled":
+            raise HTTPException(409, "Cannot add attendees to a cancelled booking")
+        invitee = conn.execute(
+            "SELECT id, username FROM users WHERE username = ?", (body.username,)
+        ).fetchone()
+        if not invitee:
+            raise HTTPException(404, "User not found")
+        if invitee["id"] == user_id or is_attendee(conn, booking_id, invitee["id"]):
+            raise HTTPException(409, "User is already part of this booking")
+        capacity = conn.execute(
+            "SELECT capacity FROM rooms WHERE id = ?", (booking["room_id"],)
+        ).fetchone()["capacity"]
+        count = conn.execute(
+            "SELECT COUNT(*) FROM attendees WHERE booking_id = ?", (booking_id,)
+        ).fetchone()[0]
+        if 1 + count + 1 > capacity:
+            raise HTTPException(409, "Room capacity exceeded")
+        conn.execute(
+            "INSERT INTO attendees (booking_id, user_id) VALUES (?, ?)", (booking_id, invitee["id"])
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return UserOut(id=invitee["id"], username=invitee["username"])
 
 
 @app.patch("/bookings/{booking_id}", response_model=Booking)
@@ -625,6 +691,8 @@ def update_booking(
             (booking_id, user_id),
         ).fetchone()
         if not row:
+            if is_attendee(conn, booking_id, user_id):
+                raise HTTPException(403, "Attendees cannot modify a booking")
             raise HTTPException(404, "Booking not found")
         start = data.get("start", parse(row["start"]))
         end = data.get("end", parse(row["end"]))
@@ -661,6 +729,8 @@ def delete_booking(
                 (booking_id, user_id),
             ).fetchone()
         if not row:
+            if is_attendee(conn, booking_id, user_id):
+                raise HTTPException(403, "Attendees cannot cancel a booking")
             raise HTTPException(404, "Booking not found")
         if parse(row["start"]) <= now_utc():
             raise HTTPException(409, "A booking that has already started cannot be cancelled")
