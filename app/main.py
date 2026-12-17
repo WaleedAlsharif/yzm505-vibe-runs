@@ -1,12 +1,17 @@
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from typing import Annotated, Optional
 
 from fastapi import FastAPI, HTTPException, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 from .db import connect
 
 app = FastAPI(title="Room Booking API")
+
+RoomName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+Capacity = Annotated[int, Field(ge=1, le=500)]
+Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+MAX_DURATION = timedelta(hours=8)
 
 TS_FMT = "%Y-%m-%dT%H:%M:%S.%f"  # fixed-width UTC, sortable as text
 
@@ -26,13 +31,13 @@ def de(s: str) -> datetime:
 
 
 class RoomIn(BaseModel):
-    name: str = Field(min_length=1)
-    capacity: int = Field(ge=1)
+    name: RoomName
+    capacity: Capacity
 
 
 class RoomPatch(BaseModel):
-    name: Optional[str] = Field(default=None, min_length=1)
-    capacity: Optional[int] = Field(default=None, ge=1)
+    name: Optional[RoomName] = None
+    capacity: Optional[Capacity] = None
 
 
 class RoomOut(BaseModel):
@@ -43,7 +48,7 @@ class RoomOut(BaseModel):
 
 class BookingIn(BaseModel):
     room_id: int
-    title: str = Field(min_length=1)
+    title: Title
     start: datetime
     end: datetime
 
@@ -54,7 +59,7 @@ class BookingIn(BaseModel):
 
 
 class BookingPatch(BaseModel):
-    title: Optional[str] = Field(default=None, min_length=1)
+    title: Optional[Title] = None
     start: Optional[datetime] = None
     end: Optional[datetime] = None
 
@@ -89,9 +94,16 @@ def _get_room(db, room_id: int):
     return row
 
 
+def _check_room_name(db, name: str, exclude_id: Optional[int] = None):
+    dup = db.execute("SELECT id FROM rooms WHERE name = ? AND id != ?", (name, exclude_id or -1)).fetchone()
+    if dup:
+        raise HTTPException(409, "Room name already exists")
+
+
 @app.post("/rooms", status_code=201, response_model=RoomOut)
 def create_room(body: RoomIn):
     with connect() as db:
+        _check_room_name(db, body.name)
         cur = db.execute("INSERT INTO rooms (name, capacity) VALUES (?, ?)", (body.name, body.capacity))
         return {"id": cur.lastrowid, **body.model_dump()}
 
@@ -113,6 +125,7 @@ def patch_room(room_id: int, body: RoomPatch):
     with connect() as db:
         room = dict(_get_room(db, room_id))
         room.update(body.model_dump(exclude_none=True))
+        _check_room_name(db, room["name"], exclude_id=room_id)
         db.execute("UPDATE rooms SET name = ?, capacity = ? WHERE id = ?", (room["name"], room["capacity"], room_id))
         return room
 
@@ -130,6 +143,8 @@ def delete_room(room_id: int):
 def _check_slot(db, room_id: int, start: datetime, end: datetime, exclude_id: Optional[int] = None):
     if end <= start:
         raise HTTPException(422, "end must be after start")
+    if end - start > MAX_DURATION:
+        raise HTTPException(422, "booking cannot last more than 8 hours")
     clash = db.execute(
         'SELECT id FROM bookings WHERE room_id = ? AND start < ? AND "end" > ? AND id != ?',
         (room_id, ser(end), ser(start), exclude_id or -1),
@@ -149,6 +164,8 @@ def _get_booking(db, booking_id: int):
 def create_booking(body: BookingIn):
     with connect() as db:
         _get_room(db, body.room_id)
+        if body.start < datetime.now(timezone.utc):
+            raise HTTPException(422, "start cannot be in the past")
         _check_slot(db, body.room_id, body.start, body.end)
         cur = db.execute(
             'INSERT INTO bookings (room_id, title, start, "end", created_at) VALUES (?, ?, ?, ?, ?)',
