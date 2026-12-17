@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from datetime import timedelta
 from typing import Annotated, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, StringConstraints, field_validator
 
@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS bookings (
     "end" TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_bookings_room_start ON bookings(room_id, start);
 """
 
 RoomName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
@@ -59,11 +60,13 @@ def get_db():
     conn = sqlite3.connect(db_path())
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.create_function("fold", 1, lambda s: s.casefold() if s is not None else None, deterministic=True)
     conn.executescript(SCHEMA)
     cols = [r["name"] for r in conn.execute("PRAGMA table_info(bookings)")]
     if "user_id" not in cols:
         conn.execute("ALTER TABLE bookings ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE")
         conn.commit()
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_bookings_user ON bookings(user_id)")
     try:
         yield conn
     finally:
@@ -279,8 +282,12 @@ def create_room(body: RoomCreate, db: sqlite3.Connection = Depends(get_db)):
 
 
 @app.get("/rooms", response_model=list[Room], dependencies=[Depends(current_user)])
-def list_rooms(db: sqlite3.Connection = Depends(get_db)):
-    return [dict(r) for r in db.execute("SELECT * FROM rooms ORDER BY id")]
+def list_rooms(min_capacity: Optional[int] = None, db: sqlite3.Connection = Depends(get_db)):
+    if min_capacity is None:
+        rows = db.execute("SELECT * FROM rooms ORDER BY id")
+    else:
+        rows = db.execute("SELECT * FROM rooms WHERE capacity >= ? ORDER BY id", (min_capacity,))
+    return [dict(r) for r in rows]
 
 
 @app.get("/rooms/{room_id}", response_model=Room, dependencies=[Depends(current_user)])
@@ -365,16 +372,46 @@ def create_booking(
 
 @app.get("/bookings", response_model=list[Booking])
 def list_bookings(
+    response: Response,
     all: bool = False,
+    room_id: Optional[int] = None,
+    q: Optional[str] = None,
+    from_: Optional[datetime] = Query(None, alias="from"),
+    to: Optional[datetime] = None,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
     db: sqlite3.Connection = Depends(get_db),
     user: sqlite3.Row = Depends(current_user),
 ):
+    if from_ is not None:
+        from_ = to_utc(from_)
+    if to is not None:
+        to = to_utc(to)
+    where, params = [], []
     if all:
         if not is_admin(user):
             raise HTTPException(403, "Admin only")
-        rows = db.execute("SELECT * FROM bookings ORDER BY id")
     else:
-        rows = db.execute("SELECT * FROM bookings WHERE user_id = ? ORDER BY id", (user["id"],))
+        where.append("user_id = ?")
+        params.append(user["id"])
+    if room_id is not None:
+        where.append("room_id = ?")
+        params.append(room_id)
+    if q:
+        where.append("instr(fold(title), ?) > 0")
+        params.append(q.casefold())
+    if from_ is not None:
+        where.append('"end" > ?')
+        params.append(to_db(from_))
+    if to is not None:
+        where.append("start < ?")
+        params.append(to_db(to))
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    total = db.execute(f"SELECT COUNT(*) FROM bookings{clause}", params).fetchone()[0]
+    rows = db.execute(
+        f"SELECT * FROM bookings{clause} ORDER BY id LIMIT ? OFFSET ?", [*params, limit, offset]
+    ).fetchall()
+    response.headers["X-Total-Count"] = str(total)
     return [booking_out(r) for r in rows]
 
 

@@ -76,3 +76,28 @@ def test_admin(client):
     assert client.delete("/bookings/999", headers=root).status_code == 404
     assert client.delete(f"/bookings/{i}", headers=root).status_code == 204
     assert client.delete(f"/rooms/{rid}", headers=root).status_code == 204
+
+
+def test_search_and_paging(client):
+    root, a = login(client, "root"), login(client, "ann")
+    r1 = client.post("/rooms", json={"name": "S", "capacity": 2}, headers=root).json()
+    r2 = client.post("/rooms", json={"name": "L", "capacity": 10}, headers=root).json()
+    assert [r["id"] for r in client.get("/rooms?min_capacity=5", headers=a).json()] == [r2["id"]]
+    base = datetime.now(timezone.utc) + timedelta(days=1)
+    for i in range(5):
+        s = base + timedelta(hours=2 * i)
+        room = r1 if i < 3 else r2
+        title = "Standup" if i % 2 == 0 else "Review"
+        body = {"room_id": room["id"], "title": title, "start": s.isoformat(),
+                "end": (s + timedelta(hours=1)).isoformat()}
+        assert client.post("/bookings", json=body, headers=a).status_code == 201
+    r = client.get("/bookings?limit=2&offset=2", headers=a)
+    assert len(r.json()) == 2 and r.headers["X-Total-Count"] == "5"
+    assert client.get("/bookings?limit=101", headers=a).status_code == 422
+    r = client.get("/bookings?q=STAND", headers=a)
+    assert len(r.json()) == 3 and r.headers["X-Total-Count"] == "3"
+    r = client.get(f"/bookings?room_id={r2['id']}&q=review", headers=a)
+    assert len(r.json()) == 1
+    r = client.get("/bookings", params={"from": (base + timedelta(hours=2, minutes=30)).isoformat(),
+                                        "to": (base + timedelta(hours=4, minutes=30)).isoformat()}, headers=a)
+    assert len(r.json()) == 2
