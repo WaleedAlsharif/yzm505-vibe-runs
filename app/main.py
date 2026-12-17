@@ -252,6 +252,7 @@ def now_utc() -> datetime:
 RoomName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 BookingTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 MAX_DURATION = timedelta(hours=8)
+MAX_UPCOMING = 5
 
 
 class BuildingIn(BaseModel):
@@ -366,6 +367,17 @@ def check_slot(conn, room_id: int, start: datetime, end: datetime, exclude_id: i
     ).fetchone()
     if row:
         raise HTTPException(409, "Room is already booked for that time slot")
+
+
+def check_user_limit(conn, user_id: int, start: datetime, exclude_id: int | None):
+    if start <= now_utc():
+        return
+    count = conn.execute(
+        "SELECT COUNT(*) FROM bookings WHERE user_id = ? AND start > ? AND id != ?",
+        (user_id, fmt(now_utc()), exclude_id if exclude_id is not None else -1),
+    ).fetchone()[0]
+    if count >= MAX_UPCOMING:
+        raise HTTPException(409, f"You can have at most {MAX_UPCOMING} upcoming bookings")
 
 
 # ---------- rooms ----------
@@ -514,6 +526,7 @@ def create_booking(
         if not conn.execute("SELECT 1 FROM rooms WHERE id = ?", (body.room_id,)).fetchone():
             raise HTTPException(404, "Room not found")
         check_slot(conn, body.room_id, body.start, body.end, None)
+        check_user_limit(conn, user_id, body.start, None)
         created = now_utc()
         cur = conn.execute(
             'INSERT INTO bookings (room_id, title, start, "end", created_at, user_id) VALUES (?, ?, ?, ?, ?, ?)',
@@ -608,6 +621,7 @@ def update_booking(
         end = data.get("end", parse(row["end"]))
         if "start" in data or "end" in data:
             check_slot(conn, row["room_id"], start, end, booking_id)
+            check_user_limit(conn, user_id, start, booking_id)
         title = data.get("title", row["title"])
         conn.execute(
             'UPDATE bookings SET title = ?, start = ?, "end" = ? WHERE id = ?',
