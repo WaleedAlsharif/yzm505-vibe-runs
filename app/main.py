@@ -204,6 +204,108 @@ def list_products(
     return [dict(r) for r in rows]
 
 
+class OrderItemIn(BaseModel):
+    product_id: Annotated[int, Field(strict=True)]
+    quantity: Annotated[int, Field(strict=True, ge=1)]
+
+
+class OrderCreate(BaseModel):
+    items: Annotated[list[OrderItemIn], Field(min_length=1)]
+
+
+class OrderItemOut(BaseModel):
+    product_id: int
+    quantity: int
+    unit_price: float
+
+
+class Order(BaseModel):
+    id: int
+    items: list[OrderItemOut]
+    total: float
+    status: str
+    created_at: str
+
+
+def _load_order(conn, row) -> dict:
+    items = conn.execute(
+        "SELECT product_id, quantity, unit_price FROM order_items WHERE order_id = ? ORDER BY id",
+        (row["id"],),
+    ).fetchall()
+    return {
+        "id": row["id"],
+        "items": [dict(i) for i in items],
+        "total": row["total"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+    }
+
+
+@app.post("/orders", response_model=Order, status_code=201)
+def create_order(body: OrderCreate, user_id: int = Depends(current_user_id)):
+    with get_db() as conn:
+        prices = {}
+        for item in body.items:
+            if item.product_id in prices:
+                continue
+            row = conn.execute(
+                "SELECT price FROM products WHERE id = ?", (item.product_id,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(
+                    status_code=422, detail=f"Unknown product {item.product_id}"
+                )
+            prices[item.product_id] = row["price"]
+
+        for item in body.items:
+            cur = conn.execute(
+                "UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?",
+                (item.quantity, item.product_id, item.quantity),
+            )
+            if cur.rowcount != 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Insufficient stock for product {item.product_id}",
+                )
+
+        total = sum(
+            Decimal(repr(prices[i.product_id])) * i.quantity for i in body.items
+        ).quantize(Decimal("0.01"))
+        created_at = datetime.now(timezone.utc).isoformat()
+        cur = conn.execute(
+            "INSERT INTO orders (user_id, total, status, created_at) VALUES (?, ?, 'placed', ?)",
+            (user_id, float(total), created_at),
+        )
+        order_id = cur.lastrowid
+        conn.executemany(
+            "INSERT INTO order_items (order_id, product_id, quantity, unit_price) "
+            "VALUES (?, ?, ?, ?)",
+            [(order_id, i.product_id, i.quantity, prices[i.product_id]) for i in body.items],
+        )
+        row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+        return _load_order(conn, row)
+
+
+@app.get("/orders", response_model=list[Order])
+def list_orders(user_id: int = Depends(current_user_id)):
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC", (user_id,)
+        ).fetchall()
+        return [_load_order(conn, r) for r in rows]
+
+
+@app.get("/orders/{order_id}", response_model=Order)
+def get_order(order_id: int, user_id: int = Depends(current_user_id)):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM orders WHERE id = ? AND user_id = ?", (order_id, user_id)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Order not found")
+        return _load_order(conn, row)
+
+
 @app.get("/products/{product_id}", response_model=Product)
 def get_product(product_id: int):
     with get_db() as conn:
