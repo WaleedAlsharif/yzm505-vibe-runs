@@ -43,6 +43,23 @@ CREATE TABLE IF NOT EXISTS users (
 )
 """
 
+ORDERS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    total REAL NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS order_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER NOT NULL REFERENCES orders(id),
+    product_id INTEGER NOT NULL,
+    quantity INTEGER NOT NULL,
+    unit_price REAL NOT NULL
+);
+"""
+
 TOKEN_TTL_SECONDS = 3600
 _FALLBACK_SECRET = secrets.token_bytes(32)
 
@@ -115,6 +132,9 @@ def get_db():
     )
     conn.execute(USERS_SCHEMA)
     conn.execute(SCHEMA)
+    for stmt in ORDERS_SCHEMA.split(";"):
+        if stmt.strip():
+            conn.execute(stmt)
     columns = [r["name"] for r in conn.execute("PRAGMA table_info(products)")]
     if "seller_id" not in columns:
         conn.execute("ALTER TABLE products ADD COLUMN seller_id INTEGER REFERENCES users(id)")
@@ -155,6 +175,29 @@ class ProductUpdate(BaseModel):
             if f in self.model_fields_set and getattr(self, f) is None:
                 raise ValueError(f"{f} cannot be null")
         return self
+
+
+class OrderItemIn(BaseModel):
+    product_id: StrictInt
+    quantity: Annotated[StrictInt, Field(ge=1)]
+
+
+class OrderCreate(BaseModel):
+    items: Annotated[list[OrderItemIn], Field(min_length=1)]
+
+
+class OrderItem(BaseModel):
+    product_id: int
+    quantity: int
+    unit_price: float
+
+
+class Order(BaseModel):
+    id: int
+    items: list[OrderItem]
+    total: float
+    status: str
+    created_at: str
 
 
 Username = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
@@ -321,6 +364,81 @@ def list_products(
     )
     response.headers["X-Total-Count"] = str(total)
     return [dict(r) for r in rows]
+
+
+def order_json(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    items = db.execute(
+        "SELECT product_id, quantity, unit_price FROM order_items WHERE order_id = ? ORDER BY id",
+        (row["id"],),
+    )
+    return {
+        "id": row["id"],
+        "items": [dict(i) for i in items],
+        "total": row["total"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+    }
+
+
+@app.post("/orders", response_model=Order, status_code=201)
+def create_order(
+    body: OrderCreate,
+    user: sqlite3.Row = Depends(current_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    prices = {}
+    for item in body.items:
+        if item.product_id not in prices:
+            row = db.execute("SELECT price FROM products WHERE id = ?", (item.product_id,)).fetchone()
+            if row is None:
+                raise HTTPException(status_code=422, detail=f"Unknown product {item.product_id}")
+            prices[item.product_id] = row["price"]
+
+    # Conditional UPDATE keeps the stock check atomic; raising rolls back earlier decrements.
+    for item in body.items:
+        cur = db.execute(
+            "UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?",
+            (item.quantity, item.product_id, item.quantity),
+        )
+        if cur.rowcount == 0:
+            db.rollback()
+            raise HTTPException(status_code=409, detail=f"Insufficient stock for product {item.product_id}")
+
+    total = round(sum(Decimal(str(prices[i.product_id])) * i.quantity for i in body.items), 2)
+    now = datetime.now(timezone.utc).isoformat()
+    cur = db.execute(
+        "INSERT INTO orders (user_id, total, status, created_at) VALUES (?, ?, 'placed', ?)",
+        (user["id"], float(total), now),
+    )
+    db.executemany(
+        "INSERT INTO order_items (order_id, product_id, quantity, unit_price) VALUES (?, ?, ?, ?)",
+        [(cur.lastrowid, i.product_id, i.quantity, prices[i.product_id]) for i in body.items],
+    )
+    row = db.execute("SELECT * FROM orders WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return order_json(db, row)
+
+
+@app.get("/orders", response_model=list[Order])
+def list_orders(
+    user: sqlite3.Row = Depends(current_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    rows = db.execute("SELECT * FROM orders WHERE user_id = ? ORDER BY id", (user["id"],)).fetchall()
+    return [order_json(db, r) for r in rows]
+
+
+@app.get("/orders/{order_id}", response_model=Order)
+def get_order(
+    order_id: int,
+    user: sqlite3.Row = Depends(current_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    row = db.execute(
+        "SELECT * FROM orders WHERE id = ? AND user_id = ?", (order_id, user["id"])
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+    return order_json(db, row)
 
 
 @app.get("/products/{product_id}", response_model=Product)
