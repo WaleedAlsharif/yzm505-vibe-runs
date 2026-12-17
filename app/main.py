@@ -43,6 +43,20 @@ CREATE TABLE IF NOT EXISTS tokens (
     user_id INTEGER NOT NULL REFERENCES users(id),
     expires_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    total REAL NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS order_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id INTEGER NOT NULL REFERENCES orders(id),
+    product_id INTEGER NOT NULL,
+    quantity INTEGER NOT NULL,
+    unit_price REAL NOT NULL
+);
 """
 
 TOKEN_TTL = timedelta(hours=24)
@@ -171,6 +185,43 @@ class Product(BaseModel):
     stock: int
     created_at: datetime
     seller_id: Optional[int]
+
+
+class OrderItemIn(BaseModel):
+    product_id: StrictInt
+    quantity: Annotated[StrictInt, Field(ge=1)]
+
+
+class OrderCreate(BaseModel):
+    items: Annotated[list[OrderItemIn], Field(min_length=1)]
+
+
+class OrderItemOut(BaseModel):
+    product_id: int
+    quantity: int
+    unit_price: float
+
+
+class Order(BaseModel):
+    id: int
+    items: list[OrderItemOut]
+    total: float
+    status: str
+    created_at: datetime
+
+
+def _order_out(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    items = conn.execute(
+        "SELECT product_id, quantity, unit_price FROM order_items WHERE order_id = ? ORDER BY id",
+        (row["id"],),
+    ).fetchall()
+    return {
+        "id": row["id"],
+        "items": [dict(i) for i in items],
+        "total": row["total"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+    }
 
 
 def _is_admin(conn: sqlite3.Connection, user_id: int) -> bool:
@@ -319,6 +370,70 @@ def update_product(
             )
             conn.commit()
         return dict(_get(conn, product_id))
+
+
+@app.post("/orders", response_model=Order, status_code=201)
+def create_order(body: OrderCreate, user_id: int = Depends(current_user_id)):
+    wanted: dict[int, int] = {}
+    for it in body.items:
+        wanted[it.product_id] = wanted.get(it.product_id, 0) + it.quantity
+    now = datetime.now(timezone.utc).isoformat()
+    with closing(connect()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            prices = {}
+            for pid in wanted:
+                row = conn.execute("SELECT price FROM products WHERE id = ?", (pid,)).fetchone()
+                if row is None:
+                    raise HTTPException(status_code=422, detail=f"Unknown product {pid}")
+                prices[pid] = row["price"]
+            for pid, qty in wanted.items():
+                cur = conn.execute(
+                    "UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ?",
+                    (qty, pid, qty),
+                )
+                if cur.rowcount != 1:
+                    raise HTTPException(status_code=409, detail=f"Insufficient stock for product {pid}")
+            total = float(
+                sum((Decimal(str(prices[p])) * q for p, q in wanted.items()), Decimal(0)).quantize(
+                    Decimal("0.01")
+                )
+            )
+            cur = conn.execute(
+                "INSERT INTO orders (user_id, total, status, created_at) VALUES (?, ?, 'placed', ?)",
+                (user_id, total, now),
+            )
+            order_id = cur.lastrowid
+            conn.executemany(
+                "INSERT INTO order_items (order_id, product_id, quantity, unit_price) "
+                "VALUES (?, ?, ?, ?)",
+                [(order_id, p, q, prices[p]) for p, q in wanted.items()],
+            )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        return _order_out(conn, conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone())
+
+
+@app.get("/orders", response_model=list[Order])
+def list_orders(user_id: int = Depends(current_user_id)):
+    with closing(connect()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC", (user_id,)
+        ).fetchall()
+        return [_order_out(conn, r) for r in rows]
+
+
+@app.get("/orders/{order_id}", response_model=Order)
+def get_order(order_id: int, user_id: int = Depends(current_user_id)):
+    with closing(connect()) as conn:
+        row = conn.execute(
+            "SELECT * FROM orders WHERE id = ? AND user_id = ?", (order_id, user_id)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Order not found")
+        return _order_out(conn, row)
 
 
 @app.delete("/products/{product_id}", status_code=204)
