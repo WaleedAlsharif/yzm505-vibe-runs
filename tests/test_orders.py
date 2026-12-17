@@ -102,3 +102,20 @@ def test_delete_archives_and_restores(client):
     assert r.status_code == 200 and r.json()["id"] == a["id"]
     assert client.get(f"/products/{a['id']}").status_code == 200
     assert client.get("/products/archived").json() == []
+
+
+def test_export_and_stats(client):
+    a, b = mk(client, 1.1, 5), mk(client, 2.25, 5)
+    o = client.post("/orders", json={"items": [{"product_id": a["id"], "quantity": 3}, {"product_id": b["id"], "quantity": 2}]}).json()
+    bob = auth(client, "bob")
+    client.post("/orders", json={"items": [{"product_id": a["id"], "quantity": 1}]}, headers=bob)
+    client.delete(f"/products/{b['id']}")
+    r = client.get("/orders/export.csv")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/csv")
+    lines = r.text.strip().splitlines()
+    assert lines[0] == "id,created_at,subtotal,discount,tax,total"
+    assert lines[1] == f"{o['id']},{o['created_at']},7.8,0.0,1.4,9.2" and len(lines) == 2
+    assert client.get("/stats").json() == {"products": 1, "units_sold": 6, "revenue": 8.9}
+    assert client.get("/stats", headers=bob).json() == {"products": 0, "units_sold": 0, "revenue": 0.0}
+    anon = TestClient(client.app)
+    assert anon.get("/orders/export.csv").status_code == 401 and anon.get("/stats").status_code == 401

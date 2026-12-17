@@ -1,5 +1,7 @@
 import base64
+import csv
 import hashlib
+import io
 import hmac
 import json
 import os
@@ -524,6 +526,37 @@ def list_orders(
 ):
     rows = db.execute("SELECT * FROM orders WHERE user_id = ? ORDER BY id", (user["id"],)).fetchall()
     return [order_json(db, r) for r in rows]
+
+
+@app.get("/orders/export.csv")
+def export_orders(
+    user: sqlite3.Row = Depends(current_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["id", "created_at", "subtotal", "discount", "tax", "total"])
+    for r in db.execute("SELECT * FROM orders WHERE user_id = ? ORDER BY id", (user["id"],)).fetchall():
+        o = order_json(db, r)
+        writer.writerow([o["id"], o["created_at"], o["subtotal"], o["discount"], o["tax"], o["total"]])
+    return Response(content=buf.getvalue(), media_type="text/csv")
+
+
+@app.get("/stats")
+def stats(
+    user: sqlite3.Row = Depends(current_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    products = db.execute(
+        "SELECT COUNT(*) FROM products WHERE seller_id = ? AND archived_at IS NULL", (user["id"],)
+    ).fetchone()[0]
+    lines = db.execute(
+        "SELECT oi.quantity, oi.unit_price FROM order_items oi "
+        "JOIN products p ON p.id = oi.product_id WHERE p.seller_id = ?",
+        (user["id"],),
+    ).fetchall()
+    revenue = money(sum((Decimal(str(l["unit_price"])) * l["quantity"] for l in lines), Decimal(0)))
+    return {"products": products, "units_sold": sum(l["quantity"] for l in lines), "revenue": float(revenue)}
 
 
 @app.get("/orders/{order_id}", response_model=Order)
