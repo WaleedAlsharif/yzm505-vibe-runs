@@ -1,9 +1,9 @@
 import sqlite3
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from pydantic import BaseModel, Field, field_validator
 
 from .auth import (
@@ -161,10 +161,47 @@ def create_product(body: ProductCreate, user_id: int = Depends(current_user_id))
 
 
 @app.get("/products", response_model=list[Product])
-def list_products():
+def list_products(
+    response: Response,
+    q: Optional[str] = None,
+    min_price: Optional[float] = None,
+    max_price: Optional[float] = None,
+    in_stock: Optional[bool] = None,
+    seller_id: Optional[int] = None,
+    sort: Literal["price_asc", "price_desc", "newest"] = "newest",
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
+    where, params = [], []
+    if q:
+        escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        where.append("(name LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\')")
+        params += [f"%{escaped}%"] * 2
+    if min_price is not None:
+        where.append("price >= ?")
+        params.append(min_price)
+    if max_price is not None:
+        where.append("price <= ?")
+        params.append(max_price)
+    if in_stock:
+        where.append("stock > 0")
+    if seller_id is not None:
+        where.append("seller_id = ?")
+        params.append(seller_id)
+    clause = f"WHERE {' AND '.join(where)}" if where else ""
+    order = {
+        "price_asc": "price ASC, id DESC",
+        "price_desc": "price DESC, id DESC",
+        "newest": "created_at DESC, id DESC",
+    }[sort]
     with get_db() as conn:
-        rows = conn.execute("SELECT * FROM products ORDER BY id").fetchall()
-        return [dict(r) for r in rows]
+        total = conn.execute(f"SELECT COUNT(*) FROM products {clause}", params).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT * FROM products {clause} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ).fetchall()
+    response.headers["X-Total-Count"] = str(total)
+    return [dict(r) for r in rows]
 
 
 @app.get("/products/{product_id}", response_model=Product)

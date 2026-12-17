@@ -121,3 +121,34 @@ def test_admin(monkeypatch):
     assert client.get("/admin/users", headers=boss).status_code == 403
     monkeypatch.setenv("ADMIN_USERNAME", "")
     assert client.get("/admin/users", headers=boss).status_code == 403
+
+
+def test_search_filter_sort_paging():
+    h2 = _auth("seller2")
+    mk = lambda n, d, p, s, h: client.post(
+        "/products", json={"name": n, "description": d, "price": p, "stock": s}, headers=h
+    ).json()
+    a = mk("Zeta Lamp", "Bright DESK light", 30.0, 0, H)
+    b = mk("Alpha Mug", None, 10.0, 5, H)
+    c = mk("100%_Cotton", "shirt", 20.0, 2, h2)
+    ids = {a["id"], b["id"], c["id"]}
+
+    def ls(**kw):
+        r = client.get("/products", params=kw)
+        assert r.status_code == 200
+        return r, [p["id"] for p in r.json() if p["id"] in ids]
+
+    assert ls(q="desk")[1] == [a["id"]]
+    assert ls(q="ALPHA")[1] == [b["id"]]
+    assert ls(q="%")[1] == [c["id"]]
+    assert ls(q="_")[1] == [c["id"]]
+    assert ls(min_price=20, max_price=30, sort="price_asc")[1] == [c["id"], a["id"]]
+    assert ls(in_stock="true", sort="price_desc")[1] == [c["id"], b["id"]]
+    assert ls(seller_id=c["seller_id"])[1] == [c["id"]]
+    assert ls(sort="newest")[1] == [c["id"], b["id"], a["id"]]
+    r = client.get("/products", params={"q": "e", "limit": 1, "offset": 1, "sort": "price_asc"})
+    assert len(r.json()) == 1 and int(r.headers["X-Total-Count"]) >= 3
+    assert client.get("/products", params={"sort": "x"}).status_code == 422
+    assert client.get("/products", params={"limit": 101}).status_code == 422
+    assert client.get("/products", params={"limit": 0}).status_code == 422
+    assert client.get("/products", params={"offset": -1}).status_code == 422
