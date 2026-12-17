@@ -44,6 +44,11 @@ CREATE TABLE IF NOT EXISTS tokens (
     user_id INTEGER NOT NULL REFERENCES users(id),
     expires_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS collaborators (
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    PRIMARY KEY (product_id, user_id)
+);
 CREATE TABLE IF NOT EXISTS orders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id),
@@ -271,6 +276,7 @@ def _get(
     product_id: int,
     owner_id: Optional[int] = None,
     archived: bool = False,
+    allow_collaborator: bool = False,
 ) -> sqlite3.Row:
     row = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
     if row is None or (row["archived_at"] is not None) != archived:
@@ -279,9 +285,20 @@ def _get(
         owner_id is not None
         and row["seller_id"] != owner_id
         and not _is_admin(conn, owner_id)
+        and not (allow_collaborator and _is_collaborator(conn, product_id, owner_id))
     ):
         raise HTTPException(status_code=403, detail="Not your product")
     return row
+
+
+def _is_collaborator(conn: sqlite3.Connection, product_id: int, user_id: int) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM collaborators WHERE product_id = ? AND user_id = ?",
+            (product_id, user_id),
+        ).fetchone()
+        is not None
+    )
 
 
 @app.get("/admin/users", response_model=list[UserOut])
@@ -372,6 +389,8 @@ def list_products(
     max_price: Optional[float] = None,
     in_stock: Optional[bool] = None,
     seller_id: Optional[int] = None,
+    collaborating: bool = False,
+    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer),
     sort: Literal["price_asc", "price_desc", "newest"] = "newest",
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
@@ -391,6 +410,10 @@ def list_products(
     if seller_id is not None:
         where.append("seller_id = ?")
         params.append(seller_id)
+    if collaborating:
+        me = current_user_id(creds)
+        where.append("id IN (SELECT product_id FROM collaborators WHERE user_id = ?)")
+        params.append(me)
     clause = f" WHERE {' AND '.join(where)}"
     order = {
         "price_asc": "price ASC, id ASC",
@@ -439,7 +462,7 @@ def update_product(
 ):
     changes = {f: getattr(body, f) for f in body.model_fields_set}
     with closing(connect()) as conn:
-        _get(conn, product_id, user_id)
+        _get(conn, product_id, user_id, allow_collaborator=True)
         if changes:
             cols = ", ".join(f"{c} = ?" for c in changes)
             conn.execute(
@@ -448,6 +471,29 @@ def update_product(
             )
             conn.commit()
         return dict(_get(conn, product_id))
+
+
+class CollaboratorAdd(BaseModel):
+    username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50)]
+
+
+@app.post("/products/{product_id}/collaborators", response_model=UserOut, status_code=201)
+def add_collaborator(
+    product_id: int, body: CollaboratorAdd, user_id: int = Depends(current_user_id)
+):
+    with closing(connect()) as conn:
+        _get(conn, product_id, user_id)
+        user = conn.execute(
+            "SELECT id, username FROM users WHERE username = ?", (body.username,)
+        ).fetchone()
+        if user is None:
+            raise HTTPException(status_code=404, detail="User not found")
+        conn.execute(
+            "INSERT OR IGNORE INTO collaborators (product_id, user_id) VALUES (?, ?)",
+            (product_id, user["id"]),
+        )
+        conn.commit()
+        return dict(user)
 
 
 @app.post("/orders", response_model=Order, status_code=201)
