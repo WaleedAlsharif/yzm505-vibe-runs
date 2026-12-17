@@ -25,7 +25,16 @@ CREATE TABLE IF NOT EXISTS tasks (
     status TEXT NOT NULL DEFAULT 'todo',
     due_date TEXT,
     created_at TEXT NOT NULL,
-    user_id INTEGER REFERENCES users(id)
+    user_id INTEGER REFERENCES users(id),
+    project_id INTEGER REFERENCES projects(id)
+)
+"""
+
+PROJECTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id)
 )
 """
 
@@ -60,10 +69,13 @@ def db():
     conn.row_factory = sqlite3.Row
     try:
         conn.execute(USERS_SCHEMA)
+        conn.execute(PROJECTS_SCHEMA)
         conn.execute(SCHEMA)
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(tasks)")]
         if "user_id" not in cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN user_id INTEGER REFERENCES users(id)")
+        if "project_id" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN project_id INTEGER REFERENCES projects(id)")
         yield conn
         conn.commit()
     finally:
@@ -84,6 +96,7 @@ class TaskCreate(BaseModel):
     description: Optional[str] = None
     status: Status = Status.todo
     due_date: Optional[date] = None
+    project_id: Optional[int] = None
 
     @field_validator("due_date")
     @classmethod
@@ -98,6 +111,7 @@ class TaskUpdate(BaseModel):
     description: Optional[str] = None
     status: Optional[Status] = None
     due_date: Optional[date] = None
+    project_id: Optional[int] = None
 
     @model_validator(mode="after")
     def _no_null_required(self):
@@ -114,6 +128,19 @@ class Task(BaseModel):
     status: Status
     due_date: Optional[date]
     created_at: datetime
+    project_id: Optional[int] = None
+
+
+ProjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+
+
+class ProjectCreate(BaseModel):
+    name: ProjectName
+
+
+class Project(BaseModel):
+    id: int
+    name: str
 
 
 def _hash_password(password: str) -> str:
@@ -226,12 +253,72 @@ def _get(conn, task_id: int, user_id: int) -> sqlite3.Row:
     return row
 
 
+def _check_project(conn, project_id: Optional[int], user_id: int) -> None:
+    if project_id is None:
+        return
+    row = conn.execute(
+        "SELECT 1 FROM projects WHERE id = ? AND user_id = ?", (project_id, user_id)
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=422, detail="project_id is not one of your projects")
+
+
+@app.post("/projects", response_model=Project, status_code=201)
+def create_project(body: ProjectCreate, user_id: int = Depends(current_user_id)):
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO projects (name, user_id) VALUES (?, ?)", (body.name, user_id)
+        )
+        return {"id": cur.lastrowid, "name": body.name}
+
+
+@app.get("/projects", response_model=list[Project])
+def list_projects(user_id: int = Depends(current_user_id)):
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id, name FROM projects WHERE user_id = ? ORDER BY id", (user_id,)
+        )
+        return [dict(r) for r in rows]
+
+
+def _get_project(conn, project_id: int, user_id: int) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT id, name FROM projects WHERE id = ? AND user_id = ?", (project_id, user_id)
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return row
+
+
+@app.get("/projects/{project_id}", response_model=Project)
+def get_project(project_id: int, user_id: int = Depends(current_user_id)):
+    with db() as conn:
+        return dict(_get_project(conn, project_id, user_id))
+
+
+@app.delete("/projects/{project_id}", status_code=204)
+def delete_project(
+    project_id: int, force: bool = False, user_id: int = Depends(current_user_id)
+):
+    with db() as conn:
+        _get_project(conn, project_id, user_id)
+        count = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE project_id = ?", (project_id,)
+        ).fetchone()[0]
+        if count and not force:
+            raise HTTPException(status_code=409, detail="Project still has tasks")
+        conn.execute("DELETE FROM tasks WHERE project_id = ?", (project_id,))
+        conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+    return Response(status_code=204)
+
+
 @app.post("/tasks", response_model=Task, status_code=201)
 def create_task(body: TaskCreate, user_id: int = Depends(current_user_id)):
     with db() as conn:
+        _check_project(conn, body.project_id, user_id)
         cur = conn.execute(
-            "INSERT INTO tasks (title, description, status, due_date, created_at, user_id)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (title, description, status, due_date, created_at, user_id,"
+            " project_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 body.title,
                 body.description,
@@ -239,6 +326,7 @@ def create_task(body: TaskCreate, user_id: int = Depends(current_user_id)):
                 body.due_date.isoformat() if body.due_date else None,
                 datetime.now(timezone.utc).isoformat(),
                 user_id,
+                body.project_id,
             ),
         )
         return dict(_get(conn, cur.lastrowid, user_id))
@@ -267,6 +355,7 @@ def list_tasks(
     status: Optional[Status] = None,
     q: Optional[str] = None,
     due_before: Optional[date] = None,
+    project_id: Optional[int] = None,
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     user_id: int = Depends(current_user_id),
@@ -291,6 +380,9 @@ def list_tasks(
         if due_before is not None:
             clauses.append("due_date IS NOT NULL AND due_date < ?")
             params.append(due_before.isoformat())
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            params.append(project_id)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         total = conn.execute(f"SELECT COUNT(*) FROM tasks{where}", params).fetchone()[0]
         rows = conn.execute(
@@ -313,6 +405,8 @@ def update_task(
 ):
     with db() as conn:
         _get(conn, task_id, user_id)
+        if "project_id" in body.model_fields_set:
+            _check_project(conn, body.project_id, user_id)
         values = {}
         for f in body.model_fields_set:
             v = getattr(body, f)
