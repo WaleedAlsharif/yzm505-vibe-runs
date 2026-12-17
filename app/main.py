@@ -66,6 +66,14 @@ CREATE TABLE IF NOT EXISTS order_items (
 );
 """
 
+COLLABORATORS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS collaborators (
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    PRIMARY KEY (product_id, user_id)
+)
+"""
+
 TOKEN_TTL_SECONDS = 3600
 _FALLBACK_SECRET = secrets.token_bytes(32)
 
@@ -138,6 +146,7 @@ def get_db():
     )
     conn.execute(USERS_SCHEMA)
     conn.execute(SCHEMA)
+    conn.execute(COLLABORATORS_SCHEMA)
     for stmt in ORDERS_SCHEMA.split(";"):
         if stmt.strip():
             conn.execute(stmt)
@@ -163,6 +172,7 @@ def check_decimals(v: float) -> float:
 
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+Username = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 Price = Annotated[StrictFloat, Field(gt=0, le=100000), AfterValidator(check_decimals)]
 Stock = Annotated[StrictInt, Field(ge=0)]
 
@@ -186,6 +196,10 @@ class ProductUpdate(BaseModel):
             if f in self.model_fields_set and getattr(self, f) is None:
                 raise ValueError(f"{f} cannot be null")
         return self
+
+
+class CollaboratorAdd(BaseModel):
+    username: Username
 
 
 class OrderItemIn(BaseModel):
@@ -226,7 +240,6 @@ class Order(BaseModel):
     created_at: str
 
 
-Username = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 Password = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 
 
@@ -304,6 +317,19 @@ def fetch_owned(db: sqlite3.Connection, product_id: int, user: sqlite3.Row) -> s
     return row
 
 
+def is_collaborator(db: sqlite3.Connection, product_id: int, user: sqlite3.Row) -> bool:
+    return db.execute(
+        "SELECT 1 FROM collaborators WHERE product_id = ? AND user_id = ?", (product_id, user["id"])
+    ).fetchone() is not None
+
+
+def fetch_editable(db: sqlite3.Connection, product_id: int, user: sqlite3.Row) -> sqlite3.Row:
+    row = fetch(db, product_id)
+    if row["seller_id"] != user["id"] and not is_admin(user) and not is_collaborator(db, product_id, user):
+        raise HTTPException(status_code=403, detail="Not your product")
+    return row
+
+
 @app.post("/auth/register", response_model=User, status_code=201)
 def register(body: Credentials, db: sqlite3.Connection = Depends(get_db)):
     try:
@@ -357,12 +383,18 @@ def list_products(
     max_price: Optional[float] = None,
     in_stock: bool = False,
     seller_id: Optional[int] = None,
+    collaborating: bool = False,
     sort: Literal["price_asc", "price_desc", "newest"] = "newest",
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer),
     db: sqlite3.Connection = Depends(get_db),
 ):
     where, params = ["archived_at IS NULL"], []
+    if collaborating:
+        user = current_user(creds, db)
+        where.append("id IN (SELECT product_id FROM collaborators WHERE user_id = ?)")
+        params.append(user["id"])
     if q:
         where.append("(contains(name, ?) OR contains(description, ?))")
         params += [q, q]
@@ -547,12 +579,33 @@ def update_product(
     user: sqlite3.Row = Depends(current_user),
     db: sqlite3.Connection = Depends(get_db),
 ):
-    fetch_owned(db, product_id, user)
+    fetch_editable(db, product_id, user)
     changes = {k: getattr(body, k) for k in body.model_fields_set}
     if changes:
         cols = ", ".join(f"{k} = ?" for k in changes)
         db.execute(f"UPDATE products SET {cols} WHERE id = ?", (*changes.values(), product_id))
     return dict(fetch(db, product_id))
+
+
+@app.post("/products/{product_id}/collaborators", response_model=User, status_code=201)
+def add_collaborator(
+    product_id: int,
+    body: CollaboratorAdd,
+    user: sqlite3.Row = Depends(current_user),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    product = fetch(db, product_id)
+    if product["seller_id"] != user["id"]:
+        raise HTTPException(status_code=403, detail="Only the seller can add collaborators")
+    target = db.execute("SELECT id, username FROM users WHERE username = ?", (body.username,)).fetchone()
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    if target["id"] == user["id"]:
+        raise HTTPException(status_code=422, detail="Seller cannot be their own collaborator")
+    db.execute(
+        "INSERT OR IGNORE INTO collaborators (product_id, user_id) VALUES (?, ?)", (product_id, target["id"])
+    )
+    return dict(target)
 
 
 @app.delete("/products/{product_id}", status_code=204)
