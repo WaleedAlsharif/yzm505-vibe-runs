@@ -86,3 +86,35 @@ def test_search_filter_paging(client):
     assert r.headers["X-Total-Count"] == "10"
     r = client.get("/tasks", params={"due_before": "2999-06-01", "status": "done", "q": "task"})
     assert r.headers["X-Total-Count"] == "2"
+
+
+def test_priority(client):
+    t = client.post("/tasks", json={"title": "a"}).json()
+    assert t["priority"] == "medium"
+    assert client.post("/tasks", json={"title": "a", "priority": "urgent"}).status_code == 422
+    assert client.patch(f"/tasks/{t['id']}", json={"priority": "bad"}).status_code == 422
+    assert client.patch(f"/tasks/{t['id']}", json={"priority": None}).status_code == 422
+    assert client.patch(f"/tasks/{t['id']}", json={"priority": "high"}).json()["priority"] == "high"
+
+
+def test_sort_priority(client):
+    def mk(title, priority, due=None):
+        return client.post("/tasks", json={"title": title, "priority": priority, "due_date": due}).json()["title"]
+    mk("low-early", "low", "2999-01-01")
+    mk("high-none", "high")
+    mk("high-late", "high", "2999-06-01")
+    mk("high-early", "high", "2999-01-01")
+    mk("med", "medium", "2999-03-01")
+    r = client.get("/tasks", params={"sort": "priority"})
+    assert [t["title"] for t in r.json()] == ["high-early", "high-late", "high-none", "med", "low-early"]
+    assert client.get("/tasks", params={"sort": "bogus"}).status_code == 422
+
+
+def test_in_progress_limit(client):
+    ids = [client.post("/tasks", json={"title": f"t{i}", "status": "in_progress"}).json()["id"] for i in range(3)]
+    assert client.post("/tasks", json={"title": "x", "status": "in_progress"}).status_code == 409
+    other = client.post("/tasks", json={"title": "y"}).json()["id"]
+    assert client.patch(f"/tasks/{other}", json={"status": "in_progress"}).status_code == 409
+    assert client.patch(f"/tasks/{ids[0]}", json={"status": "in_progress", "title": "same"}).status_code == 200
+    assert client.patch(f"/tasks/{ids[0]}", json={"status": "done"}).status_code == 200
+    assert client.patch(f"/tasks/{other}", json={"status": "in_progress"}).status_code == 200
