@@ -1,10 +1,11 @@
 import os
 import sqlite3
 from datetime import datetime, timezone
-from typing import Optional
+from datetime import timedelta
+from typing import Annotated, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 app = FastAPI(title="Room Booking API")
 
@@ -23,6 +24,10 @@ CREATE TABLE IF NOT EXISTS bookings (
     created_at TEXT NOT NULL
 );
 """
+
+RoomName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+BookingTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+MAX_DURATION = timedelta(hours=8)
 
 TS_FMT = "%Y-%m-%dT%H:%M:%S.%f"
 
@@ -63,13 +68,13 @@ def from_db(s: str) -> datetime:
 # ---------- schemas ----------
 
 class RoomCreate(BaseModel):
-    name: str = Field(min_length=1)
-    capacity: int = Field(gt=0)
+    name: RoomName
+    capacity: int = Field(ge=1, le=500)
 
 
 class RoomUpdate(BaseModel):
-    name: Optional[str] = Field(default=None, min_length=1)
-    capacity: Optional[int] = Field(default=None, gt=0)
+    name: Optional[RoomName] = None
+    capacity: Optional[int] = Field(default=None, ge=1, le=500)
 
 
 class Room(BaseModel):
@@ -80,7 +85,7 @@ class Room(BaseModel):
 
 class BookingCreate(BaseModel):
     room_id: int
-    title: str = Field(min_length=1)
+    title: BookingTitle
     start: datetime
     end: datetime
 
@@ -91,7 +96,7 @@ class BookingCreate(BaseModel):
 
 
 class BookingUpdate(BaseModel):
-    title: Optional[str] = Field(default=None, min_length=1)
+    title: Optional[BookingTitle] = None
     start: Optional[datetime] = None
     end: Optional[datetime] = None
 
@@ -130,12 +135,27 @@ def get_room_row(db: sqlite3.Connection, room_id: int) -> sqlite3.Row:
     return row
 
 
+def check_name_free(db, name: str, exclude_id: Optional[int] = None):
+    clash = db.execute(
+        "SELECT 1 FROM rooms WHERE name = ? AND id != ?",
+        (name, exclude_id if exclude_id is not None else -1),
+    ).fetchone()
+    if clash:
+        raise HTTPException(409, "A room with that name already exists")
+
+
 @app.post("/rooms", response_model=Room, status_code=201)
 def create_room(body: RoomCreate, db: sqlite3.Connection = Depends(get_db)):
-    cur = db.execute(
-        "INSERT INTO rooms (name, capacity) VALUES (?, ?)", (body.name, body.capacity)
-    )
-    db.commit()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        check_name_free(db, body.name)
+        cur = db.execute(
+            "INSERT INTO rooms (name, capacity) VALUES (?, ?)", (body.name, body.capacity)
+        )
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
     return dict(get_room_row(db, cur.lastrowid))
 
 
@@ -157,8 +177,14 @@ def update_room(room_id: int, body: RoomUpdate, db: sqlite3.Connection = Depends
         raise HTTPException(422, "Fields cannot be null")
     name = data.get("name", row["name"])
     capacity = data.get("capacity", row["capacity"])
-    db.execute("UPDATE rooms SET name = ?, capacity = ? WHERE id = ?", (name, capacity, room_id))
-    db.commit()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        check_name_free(db, name, exclude_id=room_id)
+        db.execute("UPDATE rooms SET name = ?, capacity = ? WHERE id = ?", (name, capacity, room_id))
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
     return dict(get_room_row(db, room_id))
 
 
@@ -182,6 +208,8 @@ def get_booking_row(db: sqlite3.Connection, booking_id: int) -> sqlite3.Row:
 def check_slot(db, room_id: int, start: datetime, end: datetime, exclude_id: Optional[int] = None):
     if end <= start:
         raise HTTPException(422, "end must be after start")
+    if end - start > MAX_DURATION:
+        raise HTTPException(422, "A booking can last at most 8 hours")
     clash = db.execute(
         'SELECT 1 FROM bookings WHERE room_id = ? AND start < ? AND "end" > ? AND id != ?',
         (room_id, to_db(end), to_db(start), exclude_id if exclude_id is not None else -1),
@@ -193,6 +221,8 @@ def check_slot(db, room_id: int, start: datetime, end: datetime, exclude_id: Opt
 @app.post("/bookings", response_model=Booking, status_code=201)
 def create_booking(body: BookingCreate, db: sqlite3.Connection = Depends(get_db)):
     get_room_row(db, body.room_id)
+    if body.start < datetime.now(timezone.utc):
+        raise HTTPException(422, "start cannot be in the past")
     db.execute("BEGIN IMMEDIATE")
     try:
         check_slot(db, body.room_id, body.start, body.end)
