@@ -40,6 +40,11 @@ CREATE TABLE IF NOT EXISTS discounts (
     code TEXT NOT NULL UNIQUE,
     percent INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS collaborators (
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    PRIMARY KEY (product_id, user_id)
+);
 CREATE TABLE IF NOT EXISTS order_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     order_id INTEGER NOT NULL REFERENCES orders(id),

@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Literal, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field, field_validator
 
 from .auth import (
@@ -149,6 +149,59 @@ def _get_owned(conn, product_id: int, user_id: int, archived: int = 0):
     return row
 
 
+def _get_editable(conn, product_id: int, user_id: int):
+    row = _get_or_404(conn, product_id)
+    if (
+        row["seller_id"] != user_id
+        and not is_admin(user_id)
+        and conn.execute(
+            "SELECT 1 FROM collaborators WHERE product_id = ? AND user_id = ?",
+            (product_id, user_id),
+        ).fetchone()
+        is None
+    ):
+        raise HTTPException(status_code=403, detail="Not allowed to edit this product")
+    return row
+
+
+class CollaboratorAdd(BaseModel):
+    username: Username
+
+
+class CollaboratorOut(BaseModel):
+    product_id: int
+    user_id: int
+    username: str
+
+
+@app.post(
+    "/products/{product_id}/collaborators",
+    response_model=CollaboratorOut,
+    status_code=201,
+)
+def add_collaborator(
+    product_id: int, body: CollaboratorAdd, user_id: int = Depends(current_user_id)
+):
+    with get_db() as conn:
+        product = _get_owned(conn, product_id, user_id)
+        target = conn.execute(
+            "SELECT id, username FROM users WHERE username = ?", (body.username,)
+        ).fetchone()
+        if target is None:
+            raise HTTPException(status_code=404, detail="User not found")
+        if target["id"] == product["seller_id"]:
+            raise HTTPException(status_code=422, detail="Seller cannot be a collaborator")
+        conn.execute(
+            "INSERT OR IGNORE INTO collaborators (product_id, user_id) VALUES (?, ?)",
+            (product_id, target["id"]),
+        )
+        return {
+            "product_id": product_id,
+            "user_id": target["id"],
+            "username": target["username"],
+        }
+
+
 @app.post("/products", response_model=Product, status_code=201)
 def create_product(body: ProductCreate, user_id: int = Depends(current_user_id)):
     created_at = datetime.now(timezone.utc).isoformat()
@@ -170,11 +223,17 @@ def list_products(
     max_price: Optional[float] = None,
     in_stock: Optional[bool] = None,
     seller_id: Optional[int] = None,
+    collaborating: bool = False,
     sort: Literal["price_asc", "price_desc", "newest"] = "newest",
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    authorization: Optional[str] = Header(default=None),
 ):
     where, params = ["archived = 0"], []
+    if collaborating:
+        me = current_user_id(authorization)
+        where.append("id IN (SELECT product_id FROM collaborators WHERE user_id = ?)")
+        params.append(me)
     if q:
         escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         where.append("(name LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\')")
@@ -394,7 +453,7 @@ def update_product(
 ):
     changes = {k: getattr(body, k) for k in body.model_fields_set}
     with get_db() as conn:
-        _get_owned(conn, product_id, user_id)
+        _get_editable(conn, product_id, user_id)
         if changes:
             assignments = ", ".join(f"{col} = ?" for col in changes)
             conn.execute(
